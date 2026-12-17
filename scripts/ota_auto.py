@@ -44,6 +44,7 @@ DEFAULT_TCE = (
 )
 
 log = logging.getLogger('ota_auto')
+OUTPUT_STREAM = sys.stdout
 
 
 def utcnow() -> str:
@@ -414,7 +415,7 @@ def _build_all(
                     '--cert-ota', str(ota_cert),
                 ],
                 env=env,
-                stdout=log.handlers[0].stream if log.handlers else sys.stdout,
+                stdout=OUTPUT_STREAM,
                 stderr=subprocess.STDOUT,
                 check=True,
             )
@@ -455,7 +456,7 @@ def _build_all(
 
                     log.info(
                         f'Building {user}/{device} {latest}: {shlex.join(cmd)}')
-                    stream = log.handlers[0].stream if log.handlers else sys.stdout
+                    stream = OUTPUT_STREAM
                     subprocess.run(
                         cmd,
                         cwd=repo,
@@ -701,15 +702,19 @@ def cmd_build(
 
     run_id = f'run-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}'
     log_path = logs_dir / f'{run_id}.log'
-    handler = logging.FileHandler(log_path, encoding='utf-8')
-    handler.setFormatter(logging.Formatter(
-        '%(asctime)s %(levelname)s %(message)s'))
-    root_logger = logging.getLogger()
-    root_logger.setLevel(logging.INFO)
-    root_logger.addHandler(handler)
+    log_file = log_path.open('a', encoding='utf-8')
+    formatter = logging.Formatter('%(asctime)s %(levelname)s %(message)s')
+    file_handler = logging.StreamHandler(log_file)
+    file_handler.setFormatter(formatter)
     console = logging.StreamHandler(sys.stdout)
-    console.setFormatter(handler.formatter)
-    root_logger.addHandler(console)
+    console.setFormatter(formatter)
+    global OUTPUT_STREAM
+    OUTPUT_STREAM = log_file
+    log.handlers.clear()
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    log.addHandler(file_handler)
+    log.addHandler(console)
 
     started_at = utcnow()
 
@@ -781,9 +786,9 @@ def cmd_build(
     if status == 'failed' and notify_thread:
         notify_failure(repo, read_state(repo), notify_thread, env)
 
-    handler.close()
-    root_logger.removeHandler(handler)
-    root_logger.removeHandler(console)
+    log.handlers.clear()
+    file_handler.close()
+    log_file.close()
     lock.release()
     return 0 if status == 'success' else 1
 
