@@ -56,11 +56,49 @@ device/<device>/ota.key
 device/<device>/ota.crt
 ```
 
-The output path defaults to:
+Pass `--user <user>` to use per-user signing keys and output directories:
+
+```text
+device/<user>/<device>/{avb.key,ota.key,ota.crt}
+official/<device>/{avb_pkmd.bin,ota.crt}
+```
+
+`official/<device>/` pins the official GrapheneOS verification material used to
+verify stock OTAs (pass `--verify-dir official/<device>` to `make_ota.py`).
+Per-user keys let each family member's device trust only its own OTA signing
+key. The output path defaults to:
 
 ```text
 ota/<device>/<input-basename>.<timestamp>[.magisk][.custom_kernel|.ksu_gki][.ksu_lkm].zip
 ```
+
+or, with `--user`, `ota/<user>/<device>/...`. Custota's OTA server URL points
+at the directory containing `<device>.json`:
+`https://ota.c-137.me/<user>/<device>`.
+
+`ota-build.toml` selects extra modules per device (for example TCE on
+`caiman`); devices without an entry get all official modules.
+
+### Automatic stable builds
+
+`scripts/ota_auto.py` discovers every `device/<user>/<device>/` signing key
+pair, checks the latest GrapheneOS `stable` release for each device, downloads
+and verifies the stock OTA against `official/<device>/`, and builds each
+missing user/device OTA in the background. Builds keep the newest two OTA/csig
+pairs per user/device and publish `ota/<user>/<device>/<device>.json` only on
+success.
+
+```bash
+python3 scripts/ota_auto.py status
+python3 scripts/ota_auto.py tick --notify-thread <t3-thread-id>
+python3 scripts/ota_auto.py build --retry-failed
+```
+
+`tick` is safe to schedule from a model-free T3/OpenCode automation shell
+action: it is quiet and cheap when everything is up to date. A failure sends a
+T3 message to `<t3-thread-id>` and holds that release version from automatic
+retries until a new release appears or `build --retry-failed` is run. State and
+logs live under `state/ota/`.
 
 ### Fedora toolbox (supercomputer)
 

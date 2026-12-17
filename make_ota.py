@@ -74,6 +74,11 @@ def parse_args() -> argparse.Namespace:
         help='Device name',
     )
     parser.add_argument(
+        '--user',
+        help='Owner profile name; signing keys live under '
+             'device/<user>/<device> and output under ota/<user>/<device>',
+    )
+    parser.add_argument(
         '--input',
         type=Path,
         required=True,
@@ -93,6 +98,12 @@ def parse_args() -> argparse.Namespace:
         '--output-dir',
         type=Path,
         help='Output directory',
+    )
+    parser.add_argument(
+        '--verify-dir',
+        type=Path,
+        help='Directory with pinned official verification material '
+             '(avb_pkmd.bin and ota.crt) to verify the input OTA',
     )
     parser.add_argument(
         '--module-dir',
@@ -249,7 +260,22 @@ def _extract_avb_public_key(input_ota: Path, extracted_dir: Path, output: Path):
 def ensure_verification_material(
     input_ota: Path,
     extracted_dir: Path,
+    verify_dir: Path | None = None,
 ) -> tuple[Path, Path]:
+    if verify_dir is not None:
+        avb_pkmd = verify_dir / 'avb_pkmd.bin'
+        ota_cert = verify_dir / 'ota.crt'
+
+        for path in (avb_pkmd, ota_cert):
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f'Missing pinned verification material: {path}')
+
+        digest = hashlib.sha256(avb_pkmd.read_bytes()).hexdigest()
+        logger.info(f'SHA256 of pinned public AVB key: {digest}')
+        logger.info(f'Using pinned OTA certificate: {ota_cert}')
+        return avb_pkmd, ota_cert
+
     extracted_dir.mkdir(parents=True, exist_ok=True)
 
     avb_pkmd = extracted_dir / 'avb_pkmd.bin'
@@ -395,18 +421,32 @@ def run(args: argparse.Namespace) -> None:
 
     repo_root = Path(__file__).resolve().parent
     device_dir = _default_path(args.device_dir, repo_root / 'device')
-    output_dir = _default_path(args.output_dir, repo_root / 'ota' / args.device)
+    if args.user:
+        default_output_dir = repo_root / 'ota' / args.user / args.device
+        device_path = device_dir / args.user / args.device
+    else:
+        default_output_dir = repo_root / 'ota' / args.device
+        device_path = device_dir / args.device
+    output_dir = _default_path(args.output_dir, default_output_dir)
     module_dir = _default_path(args.module_dir, repo_root / 'module')
     extract_dir = _default_path(args.extract_dir, repo_root / 'extracted')
     extracted = extract_dir / _input_basename(args.input)
-    device_path = device_dir / args.device
 
     os.environ.setdefault('TMPDIR', str(extract_dir))
 
     if not args.input.is_file():
         raise FileNotFoundError(args.input)
 
-    avb_pkmd, ota_cert = ensure_verification_material(args.input, extracted)
+    for name in ('avb.key', 'ota.key', 'ota.crt'):
+        path = device_path / name
+        if not path.is_file():
+            raise FileNotFoundError(f'Missing signing material: {path}')
+
+    avb_pkmd, ota_cert = ensure_verification_material(
+        args.input,
+        extracted,
+        args.verify_dir,
+    )
     module_paths = _official_module_paths(args, module_dir)
 
     suffixes: list[str] = []

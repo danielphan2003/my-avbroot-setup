@@ -1,0 +1,18 @@
+# Per-device OTA build settings for scripts/ota_auto.py.
+#
+# Users and devices are discovered from signing keys in:
+#   device/<user>/<device>/{avb.key,ota.key,ota.crt}
+# Pinned official GrapheneOS verification material lives in:
+#   official/<device>/{avb_pkmd.bin,ota.crt}
+#
+# Devices without an entry here build all official modules.
+
+[devices.caiman]
+modules = [
+  "custota",
+  "msd",
+  "bcr",
+  "oemunlockonboot",
+  "alterinstaller",
+  "tce",
+]
