@@ -1003,7 +1003,7 @@ def "main status" [--repo: string = ""] {
 }
 
 def start-worker [repo_dir: string, cfg: record, notify_thread: string] {
-    let script = ($repo_dir | path join "ota.nu")
+    let script = ($SCRIPT_DIR | path join "ota.nu")
     mut nu_cmd = ["nu" "--no-config-file" $script "auto" "--repo" $repo_dir]
     if ($notify_thread | is-not-empty) {
         $nu_cmd = ($nu_cmd | append ["--notify-thread" $notify_thread])
@@ -1014,17 +1014,22 @@ def start-worker [repo_dir: string, cfg: record, notify_thread: string] {
     }
 
     let settings = $cfg.settings
-    let args = [
-        "--user"
-        "--collect"
-        "--quiet"
-        "--unit=ota-autobuild"
-        $"--property=WorkingDirectory=($repo_dir)"
-        $"--property=Nice=($settings.nice)"
-        $"--property=IOSchedulingClass=($settings.ionice_class)"
-        $"--property=CPUQuota=($settings.cpu_quota)"
-        $"--setenv=RAYON_NUM_THREADS=($settings.rayon_threads)"
-    ]
+    let default_cfg = ($env.OTA_DEFAULT_CONFIG? | default "")
+    let args = (
+        [
+            "--user"
+            "--collect"
+            "--quiet"
+            "--unit=ota-autobuild"
+            $"--property=WorkingDirectory=($repo_dir)"
+            $"--property=Nice=($settings.nice)"
+            $"--property=IOSchedulingClass=($settings.ionice_class)"
+            $"--property=CPUQuota=($settings.cpu_quota)"
+            $"--setenv=RAYON_NUM_THREADS=($settings.rayon_threads)"
+            $"--setenv=PATH=($env.PATH | str join ':')"
+        ]
+        | append (if ($default_cfg | is-not-empty) { [$"--setenv=OTA_DEFAULT_CONFIG=($default_cfg)"] } else { [] })
+    )
     let final_args = ($args | append $nu_cmd)
     let res = (do { ^systemd-run ...$final_args } | complete)
     if $res.exit_code != 0 {
@@ -1098,7 +1103,7 @@ def "main auto" [
 
     if ($env.OTA_LOCK_HELD? | default "") != "1" {
         let base_child = [
-            "nu" "--no-config-file" ($repo_dir | path join "ota.nu") "auto"
+            "nu" "--no-config-file" ($SCRIPT_DIR | path join "ota.nu") "auto"
             "--repo" $repo_dir
             "--min-uptime" ($min_uptime | into string)
         ]
@@ -1108,6 +1113,8 @@ def "main auto" [
             | append (if $retry_failed { ["--retry-failed"] } else { [] })
         )
         let res = (do { with-env { OTA_LOCK_HELD: "1" } { ^flock -n $paths.run_lock ...$child_args } } | complete)
+        if ($res.stdout | is-not-empty) { print --no-newline $res.stdout }
+        if ($res.stderr | is-not-empty) { print -e --no-newline $res.stderr }
         if $res.exit_code == 0 {
             return
         }
