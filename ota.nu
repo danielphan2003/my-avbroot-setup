@@ -3,7 +3,22 @@
 # SPDX-FileCopyrightText: 2026 Daniel Phan
 # SPDX-License-Identifier: GPL-3.0-only
 
-const REPO_DEFAULT = (path self | path dirname)
+const SCRIPT_DIR = (path self | path dirname)
+
+def default-repo-dir []: nothing -> string {
+    let env_repo = ($env.OTA_REPO? | default "")
+    if ($env_repo | is-not-empty) {
+        $env_repo | path expand
+    } else if ($SCRIPT_DIR | str starts-with "/nix/store/") {
+        $env.PWD
+    } else {
+        $SCRIPT_DIR
+    }
+}
+
+def resolve-repo-dir [repo: string]: nothing -> string {
+    if ($repo | is-not-empty) { $repo | path expand } else { default-repo-dir }
+}
 
 use lib/config.nu [
     built-version
@@ -45,16 +60,17 @@ use lib/sys.nu [
 ]
 
 # Unified GrapheneOS OTA builder and automation CLI.
-# Running with no subcommand in a terminal launches an interactive build prompt.
+# Running with no subcommand in a terminal launches an interactive menu.
 def main [] {
     if (is-terminal --stdin) {
         let action = (
-            ["build (interactive)" "check" "status" "profiles" "modules" "clean"]
+            ["build (interactive)" "new profile" "check" "status" "profiles" "modules" "clean"]
             | input list $"(ansi cyan)What would you like to do?(ansi reset)"
         )
         if $action == null { return }
         match $action {
             "build (interactive)" => { main build }
+            "new profile" => { main profile new | ignore }
             "check" => { main check }
             "status" => { main status }
             "profiles" => { main profiles }
@@ -63,7 +79,7 @@ def main [] {
         }
         return
     }
-    print "Usage: ota.nu <build|auto|check|tick|status|clean|profiles|modules> [options]"
+    print "Usage: ota.nu <build|profile new|auto|check|tick|status|clean|profiles|modules> [options]"
     print "Run `ota.nu <subcommand> --help` for details."
 }
 
@@ -461,6 +477,181 @@ def prune-outputs [out_dir: string, device: string, keep: int] {
     }
 }
 
+def render-profile-toml [name: string, spec: record]: nothing -> string {
+    let block = ({ profiles: ({} | upsert $name $spec) } | to toml)
+    $block | str trim
+}
+
+def save-profile-to-config [repo_dir: string, name: string, spec: record] {
+    let cfg_path = ($repo_dir | path join "config.toml")
+    if not ($cfg_path | path exists) {
+        let tmpl = ($env.OTA_DEFAULT_CONFIG? | default "")
+        if ($tmpl | is-not-empty) and ($tmpl | path exists) {
+            open --raw $tmpl | save --force --raw $cfg_path
+        } else {
+            "" | save --force --raw $cfg_path
+        }
+    }
+    let existing_cfg = (open --raw $cfg_path | from toml)
+    if ($name in (($existing_cfg.profiles? | default {}) | columns)) {
+        error make { msg: $"Profile '($name)' already exists in ($cfg_path)" }
+    }
+    let snippet = "\n\n" + (render-profile-toml $name $spec) + "\n"
+    $snippet | save --append --raw $cfg_path
+    log-info $"Saved profile '($name)' to ($cfg_path)"
+}
+
+# Create and save a named build profile in config.toml (interactive in a terminal).
+def "main profile new" [
+    --repo: string = ""            # Repository root
+    --name: string = ""            # Profile name
+    --device: string = ""          # Device codename
+    --user: string = ""            # Optional user profile name
+    --modules: string = ""         # Comma-separated module names
+    --magisk-preinit-device: string = "" # Optional Magisk preinit block device
+    --ksu-mode: string = ""        # Optional KernelSU mode: gki or lkm
+    --ksu-block: string = ""       # Optional KernelSU LKM boot partition
+    --kernel-boot: string = ""     # Optional custom kernel Image path
+    --kernel-dtbo: string = ""     # Optional custom dtbo.img path
+    --yes                          # Save without confirmation prompt
+]: nothing -> string {
+    let repo_dir = (resolve-repo-dir $repo)
+    let cfg = (load-config $repo_dir)
+    let interactive = (is-terminal --stdin) and (not $yes)
+
+    let prof_name = (
+        (if ($name | is-not-empty) { $name } else { null })
+        | or-default {
+            if not $interactive { error make { msg: "Specify --name <profile>" } }
+            input $"(ansi cyan)Profile name \(e.g. caiman_gos\): (ansi reset)"
+        }
+        | str trim
+    )
+    if not ($prof_name =~ '^[A-Za-z0-9_-]+$') {
+        error make { msg: $"Invalid profile name '($prof_name)' \(use letters, digits, '-' or '_'\)" }
+    }
+    if ($prof_name in ($cfg.profiles | columns)) {
+        error make { msg: $"Profile '($prof_name)' already exists in config.toml" }
+    }
+
+    let eff_device = (
+        (if ($device | is-not-empty) { $device } else { null })
+        | or-default {
+            if not $interactive { error make { msg: "Specify --device <codename>" } }
+            let known_devs = (discover-pairs $repo_dir | get device | uniq | sort)
+            if ($known_devs | is-not-empty) {
+                let pick = ($known_devs | append "[enter manually]" | input list $"(ansi green)Device codename:(ansi reset)")
+                if $pick == null { error make { msg: "Aborted" } }
+                if $pick == "[enter manually]" {
+                    input $"(ansi green)Device codename: (ansi reset)"
+                } else {
+                    $pick
+                }
+            } else {
+                input $"(ansi green)Device codename \(e.g. caiman\): (ansi reset)"
+            }
+        }
+        | str trim
+    )
+    if ($eff_device | is-empty) {
+        error make { msg: "Device codename cannot be empty" }
+    }
+
+    let eff_user = if ($user | is-not-empty) {
+        $user | str trim
+    } else if $interactive {
+        let known_users = (discover-pairs $repo_dir | where device == $eff_device | get user | uniq | sort)
+        let choices = ($known_users | append ["[none]" "[enter manually]"])
+        let pick = ($choices | input list $"(ansi green)User profile for ($eff_device):(ansi reset)")
+        if $pick == null or $pick == "[none]" {
+            ""
+        } else if $pick == "[enter manually]" {
+            input $"(ansi green)User profile name: (ansi reset)" | str trim
+        } else {
+            $pick
+        }
+    } else {
+        ""
+    }
+
+    let eff_modules = if ($modules | is-not-empty) {
+        resolve-module-list $modules $cfg.modules
+    } else if $interactive {
+        let all_names = ($cfg.modules | columns | sort)
+        let picks = ($all_names | input list --multi $"(ansi cyan)Select modules \(Space to toggle, Enter to confirm\):(ansi reset)")
+        $picks | default []
+    } else {
+        default-module-names $cfg.modules
+    }
+
+    let eff_magisk_preinit = if ($magisk_preinit_device | is-not-empty) {
+        $magisk_preinit_device | str trim
+    } else if $interactive {
+        input $"(ansi yellow)Magisk preinit device \(optional, e.g. sda10, Enter to skip\): (ansi reset)" | str trim
+    } else {
+        ""
+    }
+
+    let eff_ksu_mode = if ($ksu_mode | is-not-empty) {
+        $ksu_mode | str trim
+    } else if $interactive {
+        let pick = (["none" "gki" "lkm"] | input list $"(ansi yellow)KernelSU mode:(ansi reset)")
+        if $pick == null or $pick == "none" { "" } else { $pick }
+    } else {
+        ""
+    }
+
+    let eff_ksu_block = if ($ksu_block | is-not-empty) {
+        $ksu_block | str trim
+    } else if $eff_ksu_mode == "lkm" and $interactive {
+        input --default "init_boot" $"(ansi yellow)KernelSU LKM partition: (ansi reset)" | str trim
+    } else {
+        ""
+    }
+
+    let eff_kboot = if ($kernel_boot | is-not-empty) {
+        $kernel_boot | str trim
+    } else if $interactive {
+        input $"(ansi yellow)Custom kernel Image path \(optional, Enter to skip\): (ansi reset)" | str trim
+    } else {
+        ""
+    }
+
+    let eff_kdtbo = if ($kernel_dtbo | is-not-empty) {
+        $kernel_dtbo | str trim
+    } else if $interactive and ($eff_kboot | is-not-empty) {
+        input $"(ansi yellow)Custom dtbo.img path \(optional, Enter to skip\): (ansi reset)" | str trim
+    } else {
+        ""
+    }
+
+    mut spec = {}
+    if ($eff_user | is-not-empty) { $spec = ($spec | upsert user $eff_user) }
+    $spec = ($spec | upsert device $eff_device)
+    if ($eff_modules | is-not-empty) { $spec = ($spec | upsert modules $eff_modules) }
+    if ($eff_magisk_preinit | is-not-empty) { $spec = ($spec | upsert magisk_preinit_device $eff_magisk_preinit) }
+    if ($eff_ksu_mode | is-not-empty) { $spec = ($spec | upsert ksu_mode $eff_ksu_mode) }
+    if ($eff_ksu_block | is-not-empty) { $spec = ($spec | upsert ksu_block $eff_ksu_block) }
+    if ($eff_kboot | is-not-empty) { $spec = ($spec | upsert kernel_boot $eff_kboot) }
+    if ($eff_kdtbo | is-not-empty) { $spec = ($spec | upsert kernel_dtbo $eff_kdtbo) }
+
+    let preview = (render-profile-toml $prof_name $spec)
+    if not $yes {
+        if not $interactive {
+            error make { msg: "Pass --yes to save a profile non-interactively" }
+        }
+        print $"\n(ansi cyan)Profile preview:(ansi reset)\n($preview)\n"
+        let confirm = (["Save" "Cancel"] | input list $"(ansi green)Save profile '($prof_name)' to config.toml?(ansi reset)")
+        if $confirm != "Save" {
+            print $"(ansi yellow)Cancelled.(ansi reset)"
+            return ""
+        }
+    }
+
+    save-profile-to-config $repo_dir $prof_name $spec
+    $prof_name
+}
+
 # Build a single OTA using a profile from config.toml, explicit flags, or interactive prompts.
 def "main build" [
     --repo: string = ""            # Repository root (defaults to script directory)
@@ -486,26 +677,34 @@ def "main build" [
     --skip-custota                 # Skip generating Custota csig and update JSON
     --debug-shell                  # Spawn a shell in the workdir before cleanup
 ] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     apply-env $repo_dir
     let cfg = (load-config $repo_dir)
     let interactive = (is-terminal --stdin)
 
-    # Pick a profile interactively if neither --profile nor --device was supplied in a TTY.
+    # Pick (or create) a profile interactively if neither --profile nor --device was supplied in a TTY.
     let chosen_profile = if ($profile | is-not-empty) {
         $profile
     } else if ($device | is-empty) and $interactive {
         let names = ($cfg.profiles | columns | sort)
-        if ($names | is-not-empty) {
-            let pick = ($names | append "[custom]" | input list $"(ansi cyan)Select build profile:(ansi reset)")
-            if $pick == null { return }
-            if $pick == "[custom]" { "" } else { $pick }
-        } else {
+        let choices = ($names | append ["[+ create new profile]" "[custom]"])
+        let pick = ($choices | input list $"(ansi cyan)Select build profile:(ansi reset)")
+        if $pick == null { return }
+        if $pick == "[+ create new profile]" {
+            let created = (main profile new --repo $repo_dir)
+            if ($created | is-empty) { return }
+            $created
+        } else if $pick == "[custom]" {
             ""
+        } else {
+            $pick
         }
     } else {
         ""
     }
+
+    # Reload config in case a new profile was just created interactively.
+    let cfg = (load-config $repo_dir)
 
     let prof = if ($chosen_profile | is-not-empty) {
         if not ($chosen_profile in ($cfg.profiles | columns)) {
@@ -627,7 +826,7 @@ def "main build" [
 
 # List named build profiles configured in config.toml.
 def "main profiles" [--repo: string = ""] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     let cfg = (load-config $repo_dir)
     $cfg.profiles
     | transpose name spec
@@ -645,7 +844,7 @@ def "main profiles" [--repo: string = ""] {
 
 # List declarative rootless module sources configured in config.toml.
 def "main modules" [--repo: string = ""] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     let cfg = (load-config $repo_dir)
     $cfg.modules
     | transpose name spec
@@ -749,7 +948,7 @@ def "main check" [
     --force
     --json
 ] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     let res = (compute-check $repo_dir $force)
     if $json {
         print ($res | to json --raw)
@@ -772,7 +971,7 @@ def "main check" [
 
 # Remove stale temp workdirs and orphaned partial OTA artifacts.
 def "main clean" [--repo: string = ""] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     let cfg = (load-config $repo_dir)
     let paths = (state-paths $repo_dir)
     if (is-locked $paths.run_lock) {
@@ -784,7 +983,7 @@ def "main clean" [--repo: string = ""] {
 
 # Show status of configured pairs, lock state, and last run state.
 def "main status" [--repo: string = ""] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     let paths = (state-paths $repo_dir)
     let pairs = (discover-pairs $repo_dir)
     let out = {
@@ -838,7 +1037,7 @@ def "main tick" [
     --repo: string = ""
     --notify-thread: string = ""
 ] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     apply-env $repo_dir
     let cfg = (load-config $repo_dir)
     let paths = (state-paths $repo_dir)
@@ -894,7 +1093,7 @@ def "main auto" [
     --retry-failed
     --min-uptime: int = -1 # Override settings.min_uptime_sec (0 disables boot deferral)
 ] {
-    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let repo_dir = (resolve-repo-dir $repo)
     let paths = (state-paths $repo_dir)
 
     if ($env.OTA_LOCK_HELD? | default "") != "1" {

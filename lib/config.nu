@@ -18,8 +18,16 @@ export const DEFAULT_SETTINGS = {
 }
 
 export def load-config [repo: string]: nothing -> record {
-    let path = ($repo | path join "config.toml")
-    let raw = if ($path | path exists) {
+    let local_path = ($repo | path join "config.toml")
+    let fallback_path = ($env.OTA_DEFAULT_CONFIG? | default "")
+    let path = if ($local_path | path exists) {
+        $local_path
+    } else if ($fallback_path | is-not-empty) and ($fallback_path | path exists) {
+        $fallback_path
+    } else {
+        ""
+    }
+    let raw = if ($path | is-not-empty) {
         open --raw $path | from toml
     } else {
         {}

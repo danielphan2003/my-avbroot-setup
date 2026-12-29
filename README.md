@@ -17,9 +17,22 @@ Optional environment variables (stored in gitignored `.env`, mode `600`, or prom
 
 No GitHub token (`GH_TOKEN`) is required: GitHub release modules resolve their latest tag via the `/releases/latest` redirect without hitting the REST API rate limit.
 
+## Nix
+
+A self-contained flake packages `ota` (wrapping `ota.nu`, `lib/`, `config.toml`, `nushell`, `avbroot`, `afsr`, `custota-tool`, and runtime CLI tools on `PATH`):
+
+```bash
+nix run . -- --help
+nix build .#default          # ./result/bin/ota
+nix develop                  # shell with all runtime tools
+```
+
+When invoked from `/nix/store`, `ota` defaults `--repo` to `$OTA_REPO` or the current working directory (never writing into `/nix/store`) and falls back to the packaged `config.toml` if the repo does not have one yet. `overlays.default` exports `afsr`, `custota-tool`, and `my-avbroot-setup`.
+
 ## Layout
 
-* `ota.nu`: single CLI entrypoint (`build`, `auto`, `check`, `tick`, `status`, `clean`, `profiles`, `modules`)
+* `ota.nu`: single CLI entrypoint (`build`, `profile new`, `auto`, `check`, `tick`, `status`, `clean`, `profiles`, `modules`)
+* `flake.nix` / `package.nix`: Nix flake, overlay, devShell, and wrapped `ota` binary
 * `config.toml`: global resource/temp settings, declarative `[modules.*]` sources, per-device module lists, and named build profiles
 * `lib/config.nu`: TOML config loading, `device/<user>/<device>/` discovery, release checks, zip helpers
 * `lib/fs.nu`: `afsr` metadata parsing, SELinux `file_contexts` matching, lossless append-only `[[entries]]` updates, init `.rc` writer
@@ -42,9 +55,10 @@ state/ota/{state.json,run.lock,state.lock,logs/,tmp/}
 Run `./ota.nu` with no arguments in a terminal for an interactive picker, or call subcommands directly:
 
 ```nu
+./ota.nu profile new           # interactively create and save a profile in config.toml
 ./ota.nu profiles              # list configured build profiles
 ./ota.nu modules               # list configured rootless module sources
-./ota.nu build                 # interactive build (prompts for profile/OTA/modules/passphrases)
+./ota.nu build                 # interactive build (pick/create profile, OTA, modules, passphrases)
 ./ota.nu build --profile caiman_gos --input path/to/caiman-ota_update-<ver>.zip
 ./ota.nu build --profile caiman_gos_magisk --input ota.zip --magisk Magisk.apk
 ./ota.nu build --device panther --user daniel --input ota.zip --modules custota,bcr
