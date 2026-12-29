@@ -1,0 +1,997 @@
+#!/usr/bin/env nu
+
+# SPDX-FileCopyrightText: 2026 Daniel Phan
+# SPDX-License-Identifier: GPL-3.0-only
+
+const REPO_DEFAULT = (path self | path dirname)
+
+use lib/config.nu [
+    built-version
+    discover-pairs
+    fetch-latest-version
+    load-config
+    parse-ota-metadata
+    version-gte
+]
+use lib/fs.nu [
+    ext-flush
+    load-contexts
+    open-ext-fs
+]
+use lib/kernel.nu [prepare-kernel-images]
+use lib/modules.nu [
+    ALL_MODULE_NAMES
+    OFFICIAL_MODULES
+    ensure-official-module
+    inject-module
+    module-needs-selinux
+]
+use lib/sys.nu [
+    apply-env
+    clean-debris
+    download-file
+    is-locked
+    log-error
+    log-info
+    log-warn
+    make-temp-dir
+    notify-t3
+    pick-work-base
+    read-state
+    run-cmd
+    state-paths
+    update-state
+    utcnow
+    wait-for-uptime
+]
+
+# Unified GrapheneOS OTA builder and automation CLI.
+def main [] {
+    print "Usage: ota.nu <build|auto|check|tick|status|clean|profiles> [options]"
+    print "Run `ota.nu <subcommand> --help` for details."
+}
+
+def output-filename [input_ota: string, output_dir: string, suffixes: list<string>]: nothing -> string {
+    let base = ($input_ota | path basename | str replace -r '\.zip$' '')
+    let ts = (date now | format date "%Y-%m-%d_%H-%M-%S")
+    let parts = ([$base $ts] | append $suffixes | str join ".")
+    $output_dir | path join $"($parts).zip"
+}
+
+def resolve-modules [raw_modules: any, tce_module: string]: nothing -> list<string> {
+    if $raw_modules == null {
+        let base = ($OFFICIAL_MODULES | columns | sort)
+        if ($tce_module | is-not-empty) {
+            return ($base | append "tce")
+        }
+        return $base
+    }
+    let list = if ($raw_modules | describe | str starts-with "list") {
+        $raw_modules | each {|m| $m | str trim | str lowercase } | where {|m| $m | is-not-empty }
+    } else {
+        $raw_modules | into string | split row "," | each {|m| $m | str trim | str lowercase } | where {|m| $m | is-not-empty }
+    }
+    let invalid = ($list | where {|m| $m not-in $ALL_MODULE_NAMES })
+    if ($invalid | is-not-empty) {
+        error make { msg: $"Invalid module\(s\): ($invalid | str join ', ') \(valid: ($ALL_MODULE_NAMES | str join ', ')\)" }
+    }
+    if ("tce" in $list) and ($tce_module | is-empty) {
+        error make { msg: "Module list includes 'tce', but TCE module path is missing (set --module-tce or TCE_MODULE)" }
+    }
+    $list
+}
+
+def verify-ota [
+    input_ota: string
+    avb_pkmd: string
+    ota_cert: string
+    settings: record
+] {
+    log-info $"Verifying stock OTA: ($input_ota)"
+    mut argv = ["avbroot" "ota" "verify" "--input" $input_ota]
+    if ($avb_pkmd | is-not-empty) {
+        $argv = ($argv | append ["--public-key-avb" $avb_pkmd])
+    }
+    if ($ota_cert | is-not-empty) {
+        $argv = ($argv | append ["--cert-ota" $ota_cert])
+    }
+    run-cmd $argv --low-prio --nice $settings.nice --ionice-class $settings.ionice_class --rayon-threads $settings.rayon_threads
+}
+
+def ensure-verification-material [
+    input_ota: string
+    work_root: string
+    verify_dir: string
+    settings: record
+]: nothing -> record {
+    if ($verify_dir | is-not-empty) {
+        let avb_pkmd = ($verify_dir | path join "avb_pkmd.bin")
+        let ota_cert = ($verify_dir | path join "ota.crt")
+        for p in [$avb_pkmd $ota_cert] {
+            if not ($p | path exists) {
+                error make { msg: $"Missing pinned verification material: ($p)" }
+            }
+        }
+        let digest = (open --raw $avb_pkmd | hash sha256)
+        log-info $"SHA256 of pinned public AVB key: ($digest)"
+        return { avb_pkmd: $avb_pkmd, ota_cert: $ota_cert }
+    }
+
+    let avb_pkmd = ($work_root | path join "verify_avb_pkmd.bin")
+    let ota_cert = ($work_root | path join "verify_ota.crt")
+    log-info "Extracting verification material from input OTA"
+    run-cmd [
+        "avbroot" "ota" "extract"
+        "--input" $input_ota
+        "--none"
+        "--public-key-avb" $avb_pkmd
+        "--cert-ota" $ota_cert
+    ] --low-prio --nice $settings.nice --ionice-class $settings.ionice_class --rayon-threads $settings.rayon_threads
+    let digest = (open --raw $avb_pkmd | hash sha256)
+    log-info $"SHA256 of public AVB key from input OTA: ($digest)"
+    { avb_pkmd: $avb_pkmd, ota_cert: $ota_cert }
+}
+
+# Single-pass in-process OTA patching pipeline.
+# Deletes unpacked trees and raw images immediately after each partition packs
+# so peak tmpfs/disk usage drops by ~2x during `avbroot ota patch` and `gen-csig`.
+def patch-single-ota [opts: record] {
+    let settings = $opts.settings
+    let pass_avb = ($env.PASS_AVB_ENV_VAR? | default "")
+    let pass_ota = ($env.PASS_OTA_ENV_VAR? | default "")
+    if ($pass_avb | is-empty) { error make { msg: "Please set PASS_AVB_ENV_VAR" } }
+    if ($pass_ota | is-empty) { error make { msg: "Please set PASS_OTA_ENV_VAR" } }
+
+    let input_ota = ($opts.input | path expand)
+    if not ($input_ota | path exists) {
+        error make { msg: $"Input OTA not found: ($input_ota)" }
+    }
+
+    let sign_key_avb = ($opts.device_dir | path join "avb.key")
+    let sign_key_ota = ($opts.device_dir | path join "ota.key")
+    let sign_cert_ota = ($opts.device_dir | path join "ota.crt")
+    for p in [$sign_key_avb $sign_key_ota $sign_cert_ota] {
+        if not ($p | path exists) {
+            error make { msg: $"Missing signing material: ($p)" }
+        }
+    }
+
+    let work_base = (pick-work-base $settings $opts.repo)
+    let work_root = (make-temp-dir $work_base "my-avbroot-setup-work")
+    let images_dir = ($work_root | path join "images")
+    let tools_tmp = ($work_root | path join "tools")
+    mkdir $images_dir $tools_tmp
+
+    try {
+        let prev_tmpdir = ($env.TMPDIR? | default "")
+        $env.TMPDIR = $work_root
+
+        # Verify stock OTA only when the caller hasn't already verified it once.
+        if not ($opts.skip_verify? | default false) {
+            let vm = (ensure-verification-material $input_ota $work_root $opts.verify_dir $settings)
+            verify-ota $input_ota $vm.avb_pkmd $vm.ota_cert $settings
+        }
+
+        # Resolve module zips/sigs.
+        let token = ($env.GH_TOKEN? | default "")
+        let module_dir = ($opts.repo | path join "module")
+        mut resolved_modules = []
+        for name in $opts.modules {
+            if $name == "tce" {
+                let tce = ($opts.tce_module | path expand)
+                if not ($tce | path exists) {
+                    error make { msg: $"TCE module not found: ($tce)" }
+                }
+                $resolved_modules = ($resolved_modules | append { name: "tce", zip: $tce, sig: "" })
+            } else {
+                let pair = (ensure-official-module $name $module_dir $token)
+                $resolved_modules = ($resolved_modules | append { name: $name, zip: $pair.zip, sig: $pair.sig })
+            }
+        }
+
+        # Prepare optional kernel / KernelSU replacements.
+        mut suffixes = []
+        mut patch_extra = ($opts.patch_args? | default [])
+        let magisk = ($opts.magisk? | default "")
+        let magisk_preinit = ($opts.magisk_preinit_device? | default "")
+        if ($magisk | is-not-empty) or ($magisk_preinit | is-not-empty) {
+            if ($magisk | is-empty) or ($magisk_preinit | is-empty) {
+                error make { msg: "--magisk and --magisk-preinit-device must be provided together" }
+            }
+            let magisk_path = ($magisk | path expand)
+            if not ($magisk_path | path exists) {
+                error make { msg: $"Magisk APK not found: ($magisk_path)" }
+            }
+            $suffixes = ($suffixes | append "magisk")
+            $patch_extra = ($patch_extra | append ["--magisk" $magisk_path "--magisk-preinit-device" $magisk_preinit])
+        } else if ($patch_extra | is-empty) {
+            $patch_extra = ["--rootless"]
+        }
+
+        let kern = (prepare-kernel-images $input_ota $work_root $sign_key_avb "PASS_AVB_ENV_VAR" {
+            kernel_zip: ($opts.kernel_zip? | default "")
+            kernel_boot: ($opts.kernel_boot? | default "")
+            kernel_dtbo: ($opts.kernel_dtbo? | default "")
+            ksu_block: ($opts.ksu_block? | default "")
+            ksu_mode: ($opts.ksu_mode? | default "")
+            ksu_module: ($opts.ksu_module? | default ("~/Downloads/android14-6.1_kernelsu.ko" | path expand))
+            ksu_kmi: ($opts.ksu_kmi? | default "android14-6.1")
+            nice: $settings.nice
+            ionice_class: $settings.ionice_class
+            rayon_threads: $settings.rayon_threads
+        })
+        $suffixes = ($suffixes | append $kern.suffixes)
+
+        mut replacements = $kern.replacements
+
+        if ($resolved_modules | is-not-empty) {
+            let need_selinux = (module-needs-selinux $opts.modules)
+            let ext_parts = if $need_selinux { ["system" "vendor"] } else { ["system"] }
+            let boot_parts = if $need_selinux { ["vendor_boot"] } else { [] }
+            let all_parts = ($ext_parts | append $boot_parts)
+
+            let missing = ($all_parts | where {|p| not ($images_dir | path join $"($p).img" | path exists) })
+            if ($missing | is-not-empty) {
+                log-info $"Extracting partitions: ($missing | str join ', ')"
+                mut ex_argv = ["avbroot" "ota" "extract" "--input" $input_ota "--directory" $images_dir]
+                for p in $missing {
+                    $ex_argv = ($ex_argv | append ["--partition" $p])
+                }
+                run-cmd $ex_argv --low-prio --nice $settings.nice --ionice-class $settings.ionice_class --rayon-threads $settings.rayon_threads
+            }
+
+            # Unpack boot images (vendor_boot) for sepolicy patching.
+            for p in $boot_parts {
+                let pdir = ($work_root | path join $p)
+                mkdir $pdir
+                run-cmd ["avbroot" "avb" "unpack" "--quiet" "--input" ($images_dir | path join $"($p).img")] --cwd $pdir
+                run-cmd ["avbroot" "boot" "unpack" "--quiet" "--input" ($pdir | path join "raw.img")] --cwd $pdir
+                run-cmd ["avbroot" "cpio" "unpack" "--quiet" "--input" ($pdir | path join "ramdisk.img.0")] --cwd $pdir
+            }
+
+            # Unpack ext images (system, vendor).
+            for p in $ext_parts {
+                let pdir = ($work_root | path join $p)
+                mkdir $pdir
+                log-info $"Unpacking filesystem: ($p).img"
+                run-cmd ["avbroot" "avb" "unpack" "--quiet" "--input" ($images_dir | path join $"($p).img")] --cwd $pdir
+                run-cmd ["afsr" "unpack" "--input" ($pdir | path join "raw.img")] --cwd $pdir
+            }
+
+            let sys_dir = ($work_root | path join "system")
+            let ctx_path = ($sys_dir | path join "fs_tree" "system" "etc" "selinux" "plat_file_contexts")
+            let contexts = (load-contexts $ctx_path)
+            mut sys_fs = (open-ext-fs $sys_dir $contexts)
+
+            let sepolicies = if $need_selinux {
+                [
+                    ($work_root | path join "vendor_boot" "cpio_tree" "sepolicy")
+                    ($work_root | path join "vendor" "fs_tree" "etc" "selinux" "precompiled_sepolicy")
+                ]
+            } else {
+                []
+            }
+
+            for m in $resolved_modules {
+                $sys_fs = (inject-module $m.name $m.zip $m.sig $sys_fs $sepolicies $tools_tmp)
+            }
+
+            ext-flush $sys_fs
+
+            # Repack each partition and immediately drop its unpacked tree + raw.img
+            # so peak footprint shrinks before `avbroot ota patch`.
+            if "vendor" in $ext_parts {
+                let vdir = ($work_root | path join "vendor")
+                let vimg = ($images_dir | path join "vendor.img")
+                log-info "Repacking vendor.img"
+                run-cmd ["afsr" "pack" "--output" ($vdir | path join "raw.img")] --cwd $vdir
+                run-cmd ["avbroot" "avb" "pack" "--quiet" "--output" $vimg "--key" $sign_key_avb "--pass-env-var" "PASS_AVB_ENV_VAR" "--recompute-size"] --cwd $vdir
+                rm -rf $vdir
+                $replacements = ($replacements | upsert "vendor" $vimg)
+            }
+
+            for p in $boot_parts {
+                let bdir = ($work_root | path join $p)
+                let bimg = ($images_dir | path join $"($p).img")
+                log-info $"Repacking ($p).img"
+                run-cmd ["avbroot" "cpio" "pack" "--quiet" "--output" ($bdir | path join "ramdisk.img.0")] --cwd $bdir
+                run-cmd ["avbroot" "boot" "pack" "--quiet" "--output" ($bdir | path join "raw.img")] --cwd $bdir
+                run-cmd ["avbroot" "avb" "pack" "--quiet" "--output" $bimg "--key" $sign_key_avb "--pass-env-var" "PASS_AVB_ENV_VAR"] --cwd $bdir
+                rm -rf $bdir
+                $replacements = ($replacements | upsert $p $bimg)
+            }
+
+            let simg = ($images_dir | path join "system.img")
+            log-info "Repacking system.img"
+            run-cmd ["afsr" "pack" "--output" ($sys_dir | path join "raw.img")] --cwd $sys_dir
+            run-cmd ["avbroot" "avb" "pack" "--quiet" "--output" $simg "--key" $sign_key_avb "--pass-env-var" "PASS_AVB_ENV_VAR" "--recompute-size"] --cwd $sys_dir
+            rm -rf $sys_dir
+            $replacements = ($replacements | upsert "system" $simg)
+        }
+
+        rm -rf $tools_tmp
+
+        let output_ota = if ($opts.output? | is-not-empty) {
+            $opts.output | path expand
+        } else {
+            output-filename $input_ota $opts.output_dir $suffixes
+        }
+        mkdir ($output_ota | path dirname)
+
+        let rep_names = ($replacements | columns | sort | str join ", ")
+        log-info $"Patching OTA \(replace: ($rep_names)\): ($output_ota)"
+        mut patch_argv = [
+            "avbroot" "ota" "patch"
+            "--input" $input_ota
+            "--output" $output_ota
+            "--key-avb" $sign_key_avb
+            "--key-ota" $sign_key_ota
+            "--cert-ota" $sign_cert_ota
+            "--pass-avb-env-var" "PASS_AVB_ENV_VAR"
+            "--pass-ota-env-var" "PASS_OTA_ENV_VAR"
+        ]
+        $patch_argv = ($patch_argv | append $patch_extra)
+        for kv in ($replacements | transpose part img) {
+            $patch_argv = ($patch_argv | append ["--replace" $kv.part $kv.img])
+        }
+        run-cmd $patch_argv --low-prio --nice $settings.nice --ionice-class $settings.ionice_class --rayon-threads $settings.rayon_threads
+
+        # Free all replacement images before `custota-tool gen-csig` reads the output zip.
+        rm -rf $images_dir
+
+        if not ($opts.skip_custota? | default false) {
+            log-info $"Generating Custota csig: ($output_ota).csig"
+            run-cmd [
+                "custota-tool" "gen-csig"
+                "--input" $output_ota
+                "--key" $sign_key_ota
+                "--cert" $sign_cert_ota
+                "--passphrase-env-var" "PASS_OTA_ENV_VAR"
+            ] --low-prio --nice $settings.nice --ionice-class $settings.ionice_class --rayon-threads $settings.rayon_threads
+
+            let meta = (parse-ota-metadata $output_ota)
+            let codename = $meta."pre-device"
+            let update_info = ($output_ota | path dirname | path join $"($codename).json")
+            log-info $"Updating Custota update info: ($update_info)"
+            run-cmd [
+                "custota-tool" "gen-update-info"
+                "--file" $update_info
+                "--location" ($output_ota | path basename)
+            ]
+        }
+
+        if ($opts.debug_shell? | default false) {
+            let sh = ($env.SHELL? | default "bash")
+            log-info $"Opening debug shell in ($work_root)"
+            run-cmd [$sh] --cwd $work_root
+        }
+
+        if ($prev_tmpdir | is-not-empty) {
+            $env.TMPDIR = $prev_tmpdir
+        }
+        rm -rf $work_root
+        log-info $"Built OTA: ($output_ota)"
+        $output_ota
+    } catch {|err|
+        if ($opts.debug_shell? | default false) {
+            let sh = ($env.SHELL? | default "bash")
+            log-warn $"Build failed; opening debug shell in ($work_root)"
+            try { run-cmd [$sh] --cwd $work_root }
+        }
+        rm -rf $work_root
+        error make { msg: $err.msg }
+    }
+}
+
+def prune-outputs [out_dir: string, device: string, keep: int] {
+    if not ($out_dir | path exists) {
+        return
+    }
+    let zips = (
+        try {
+            glob ($out_dir | path join $"($device)-ota_update-*.zip")
+            | each {|p| { path: $p, modified: (ls -D $p | first | get modified) } }
+            | sort-by modified --reverse
+            | get path
+        } catch {
+            []
+        }
+    )
+    for old_zip in ($zips | skip $keep) {
+        for p in [$old_zip $"($old_zip).csig"] {
+            if ($p | path exists) {
+                log-info $"Removing old OTA artifact: ($p | path basename)"
+                rm -f $p
+            }
+        }
+    }
+}
+
+# Build a single OTA using a named profile from ota-build.toml or explicit flags.
+def "main build" [
+    --repo: string = ""            # Repository root (defaults to script directory)
+    --profile: string = ""         # Named profile from ota-build.toml
+    --device: string = ""          # Device codename (overrides profile)
+    --user: string = ""            # User profile under device/<user>/<device>
+    --input: string = ""           # Input stock OTA zip
+    --output: string = ""          # Output patched OTA zip
+    --verify-dir: string = ""      # Pinned official verification dir (avb_pkmd.bin, ota.crt)
+    --modules: string = ""         # Comma-separated module list
+    --module-tce: string = ""      # TCE module zip path
+    --magisk: string = ""          # Magisk APK path
+    --magisk-preinit-device: string = "" # Magisk preinit block device
+    --kernel-zip: string = ""      # AnyKernel3 zip path
+    --kernel-boot: string = ""     # Custom kernel Image path
+    --kernel-dtbo: string = ""     # Custom dtbo.img path
+    --ksu-block: string = ""       # Boot partition for KernelSU LKM
+    --ksu-mode: string = ""        # KernelSU mode: gki or lkm
+    --ksu-module: string = ""      # KernelSU LKM .ko path
+    --ksu-kmi: string = "android14-6.1" # KernelSU KMI string
+    --patch-arg: list<string> = [] # Extra args passed to `avbroot ota patch`
+    --skip-verify                  # Skip stock OTA verification (use only if already verified)
+    --skip-custota                 # Skip generating Custota csig and update JSON
+    --debug-shell                  # Spawn a shell in the workdir before cleanup
+] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    apply-env $repo_dir
+    let cfg = (load-config $repo_dir)
+
+    let prof = if ($profile | is-not-empty) {
+        if not ($profile in ($cfg.profiles | columns)) {
+            error make { msg: $"Unknown profile '($profile)'. Available: ($cfg.profiles | columns | sort | str join ', ')" }
+        }
+        $cfg.profiles | get $profile
+    } else {
+        {}
+    }
+
+    let eff_device = if ($device | is-not-empty) { $device } else { $prof.device? | default "" }
+    if ($eff_device | is-empty) {
+        error make { msg: "Specify --device or --profile" }
+    }
+    let eff_user = if ($user | is-not-empty) { $user } else { $prof.user? | default "" }
+    if ($input | is-empty) {
+        error make { msg: "Specify --input <stock-ota.zip>" }
+    }
+
+    let eff_tce = if ($module_tce | is-not-empty) {
+        $module_tce
+    } else if ($prof.tce_module_env? | is-not-empty) and (($env | get -o $prof.tce_module_env | default "") | is-not-empty) {
+        $env | get $prof.tce_module_env
+    } else if ($prof.tce_module? | is-not-empty) {
+        $prof.tce_module
+    } else {
+        $env.TCE_MODULE? | default ""
+    }
+
+    let raw_mods = if ($modules | is-not-empty) {
+        $modules
+    } else if ($prof.modules? != null) {
+        $prof.modules
+    } else {
+        null
+    }
+    let eff_modules = (resolve-modules $raw_mods $eff_tce)
+
+    let device_dir = if ($eff_user | is-not-empty) {
+        $repo_dir | path join "device" $eff_user $eff_device
+    } else {
+        $repo_dir | path join "device" $eff_device
+    }
+    let output_dir = if ($eff_user | is-not-empty) {
+        $repo_dir | path join "ota" $eff_user $eff_device
+    } else {
+        $repo_dir | path join "ota" $eff_device
+    }
+    let eff_verify = if ($verify_dir | is-not-empty) {
+        $verify_dir | path expand
+    } else {
+        let candidate = ($repo_dir | path join "official" $eff_device)
+        if ($candidate | path join "avb_pkmd.bin" | path exists) and ($candidate | path join "ota.crt" | path exists) {
+            $candidate
+        } else {
+            ""
+        }
+    }
+
+    patch-single-ota {
+        repo: $repo_dir
+        settings: $cfg.settings
+        input: $input
+        output: $output
+        output_dir: $output_dir
+        device_dir: $device_dir
+        verify_dir: $eff_verify
+        modules: $eff_modules
+        tce_module: $eff_tce
+        magisk: $magisk
+        magisk_preinit_device: (if ($magisk_preinit_device | is-not-empty) { $magisk_preinit_device } else { $prof.magisk_preinit_device? | default "" })
+        kernel_zip: $kernel_zip
+        kernel_boot: (if ($kernel_boot | is-not-empty) { $kernel_boot } else { $prof.kernel_boot? | default "" })
+        kernel_dtbo: (if ($kernel_dtbo | is-not-empty) { $kernel_dtbo } else { $prof.kernel_dtbo? | default "" })
+        ksu_block: (if ($ksu_block | is-not-empty) { $ksu_block } else { $prof.ksu_block? | default "" })
+        ksu_mode: (if ($ksu_mode | is-not-empty) { $ksu_mode } else { $prof.ksu_mode? | default "" })
+        ksu_module: (if ($ksu_module | is-not-empty) { $ksu_module } else { "~/Downloads/android14-6.1_kernelsu.ko" | path expand })
+        ksu_kmi: $ksu_kmi
+        patch_args: $patch_arg
+        skip_verify: $skip_verify
+        skip_custota: $skip_custota
+        debug_shell: $debug_shell
+    } | ignore
+}
+
+# List named build profiles configured in ota-build.toml.
+def "main profiles" [--repo: string = ""] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let cfg = (load-config $repo_dir)
+    $cfg.profiles
+    | transpose name spec
+    | each {|r|
+        {
+            name: $r.name
+            user: ($r.spec.user? | default "-")
+            device: ($r.spec.device? | default "-")
+            modules: (($r.spec.modules? | default ["(official)"]) | str join ",")
+            ksu: ($r.spec.ksu_mode? | default "-")
+            magisk_preinit: ($r.spec.magisk_preinit_device? | default "-")
+        }
+    }
+}
+
+def compute-check [repo_dir: string, force: bool]: nothing -> record {
+    let now = (utcnow)
+    let paths = (state-paths $repo_dir)
+    if (is-locked $paths.run_lock) {
+        return {
+            status: "running"
+            checkedAt: $now
+            targets: []
+            detail: "build already running"
+        }
+    }
+
+    let pairs = (discover-pairs $repo_dir)
+    if ($pairs | is-empty) {
+        return {
+            status: "up_to_date"
+            checkedAt: $now
+            targets: []
+            detail: "no signing key pairs found"
+        }
+    }
+
+    let state = (read-state $repo_dir)
+    let failed_targets = ($state.failed_targets? | default {})
+    mut latest_by_dev = {}
+    mut errors = []
+
+    for dev in ($pairs | get device | uniq | sort) {
+        let fetched = (try {
+            { ok: true, version: (fetch-latest-version $dev), err: "" }
+        } catch {|err|
+            { ok: false, version: "", err: $"($dev): ($err.msg)" }
+        })
+        if $fetched.ok {
+            $latest_by_dev = ($latest_by_dev | upsert $dev $fetched.version)
+        } else {
+            $errors = ($errors | append $fetched.err)
+        }
+    }
+
+    mut targets = []
+    for p in $pairs {
+        let latest = ($latest_by_dev | get -o $p.device | default "")
+        if ($latest | is-empty) { continue }
+        let current = (built-version $repo_dir $p.user $p.device)
+        if (not $force) and ($current != null) and (version-gte $current $latest) {
+            continue
+        }
+        let key = $"($p.user)/($p.device)"
+        let failed = ($failed_targets | get -o $key | default null)
+        if (not $force) and ($failed != null) and (($failed.version? | default "") == $latest) {
+            continue
+        }
+        $targets = ($targets | append {
+            user: $p.user
+            device: $p.device
+            current: ($current | default "none")
+            latest: $latest
+        })
+    }
+
+    let detail = ($errors | str join "; " | str substring ..<300)
+    if ($targets | is-not-empty) {
+        { status: "needs_build", checkedAt: $now, targets: $targets, detail: $detail }
+    } else if ($errors | is-not-empty) {
+        { status: "check_error", checkedAt: $now, targets: [], detail: $detail }
+    } else {
+        { status: "up_to_date", checkedAt: $now, targets: [], detail: "all configured targets up to date" }
+    }
+}
+
+# Check all discovered user/device pairs against GrapheneOS stable releases.
+def "main check" [
+    --repo: string = ""
+    --force
+    --json
+] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let res = (compute-check $repo_dir $force)
+    if $json {
+        print ($res | to json --raw)
+    } else {
+        print $"status: ($res.status)"
+        for t in $res.targets {
+            print $"  ($t.user)/($t.device): ($t.current) -> ($t.latest)"
+        }
+        if ($res.detail | is-not-empty) {
+            print $"detail: ($res.detail)"
+        }
+    }
+}
+
+# Remove stale temp workdirs and orphaned partial OTA artifacts.
+def "main clean" [--repo: string = ""] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let cfg = (load-config $repo_dir)
+    let paths = (state-paths $repo_dir)
+    if (is-locked $paths.run_lock) {
+        error make { msg: "Build worker is currently running; refusing to clean" }
+    }
+    let res = (clean-debris $repo_dir $cfg.settings.tmpfs_dir)
+    log-info $"Cleanup complete \(removed ($res.removed) item\(s\)\)"
+}
+
+# Show status of configured pairs, lock state, and last run state.
+def "main status" [--repo: string = ""] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let paths = (state-paths $repo_dir)
+    let pairs = (discover-pairs $repo_dir)
+    let out = {
+        now: (utcnow)
+        repo: $repo_dir
+        running: (is-locked $paths.run_lock)
+        pairs: ($pairs | each {|p|
+            {
+                user: $p.user
+                device: $p.device
+                built_version: (built-version $repo_dir $p.user $p.device)
+            }
+        })
+        state: (read-state $repo_dir)
+    }
+    print ($out | to json --indent 2)
+}
+
+def start-worker [repo_dir: string, cfg: record, notify_thread: string] {
+    let script = ($repo_dir | path join "ota.nu")
+    mut nu_cmd = ["nu" "--no-config-file" $script "auto" "--repo" $repo_dir]
+    if ($notify_thread | is-not-empty) {
+        $nu_cmd = ($nu_cmd | append ["--notify-thread" $notify_thread])
+    }
+
+    if (which systemd-run | is-empty) {
+        error make { msg: "systemd-run is required to launch detached background builds" }
+    }
+
+    let settings = $cfg.settings
+    mut args = [
+        "--user"
+        "--collect"
+        "--quiet"
+        "--unit=ota-autobuild"
+        $"--property=WorkingDirectory=($repo_dir)"
+        $"--property=Nice=($settings.nice)"
+        $"--property=IOSchedulingClass=($settings.ionice_class)"
+        $"--property=CPUQuota=($settings.cpu_quota)"
+        $"--setenv=RAYON_NUM_THREADS=($settings.rayon_threads)"
+    ]
+    let final_args = ($args | append $nu_cmd)
+    let res = (do { ^systemd-run ...$final_args } | complete)
+    if $res.exit_code != 0 {
+        error make { msg: $"systemd-run failed \(($res.exit_code)\): ($res.stderr | str trim)" }
+    }
+}
+
+# Lightweight scheduler entrypoint: recovers stale state, checks releases, starts worker if needed.
+def "main tick" [
+    --repo: string = ""
+    --notify-thread: string = ""
+] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    apply-env $repo_dir
+    let cfg = (load-config $repo_dir)
+    let paths = (state-paths $repo_dir)
+
+    let state = (read-state $repo_dir)
+    if ($state.running? != null) and (not (is-locked $paths.run_lock)) {
+        let cur = $state.running
+        let updated = (update-state $repo_dir {
+            running: null
+            last: {
+                run_id: ($cur.run_id? | default $"stale-(random int 100000..999999)")
+                status: "failed"
+                started_at: ($cur.started_at? | default null)
+                finished_at: (utcnow)
+                error: "build worker exited without writing a result"
+                log: ($cur.log? | default null)
+                results: []
+            }
+        })
+        if ($notify_thread | is-not-empty) {
+            notify-t3 $repo_dir $updated $notify_thread | ignore
+        }
+    } else if ($notify_thread | is-not-empty) {
+        notify-t3 $repo_dir $state $notify_thread | ignore
+    }
+
+    let check = (compute-check $repo_dir false)
+    if $check.status == "running" {
+        print "ota-auto: build already running"
+        return
+    }
+    if $check.status == "up_to_date" {
+        print "ota-auto: all configured user/device OTAs are up to date"
+        return
+    }
+    if $check.status == "check_error" {
+        log-error $"ota-auto: check failed: ($check.detail)"
+        return
+    }
+
+    for t in $check.targets {
+        print $"ota-auto: ($t.user)/($t.device) needs ($t.latest) \(current ($t.current)\)"
+    }
+    start-worker $repo_dir $cfg $notify_thread
+    print "ota-auto: started background build worker"
+}
+
+# Build missing GrapheneOS stable OTAs for all discovered user/device pairs.
+# Re-execs under flock so the kernel holds run.lock for the entire lifetime.
+def "main auto" [
+    --repo: string = ""
+    --notify-thread: string = ""
+    --retry-failed
+    --min-uptime: int = -1 # Override settings.min_uptime_sec (0 disables boot deferral)
+] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let paths = (state-paths $repo_dir)
+
+    if ($env.OTA_LOCK_HELD? | default "") != "1" {
+        let base_child = [
+            "nu" "--no-config-file" ($repo_dir | path join "ota.nu") "auto"
+            "--repo" $repo_dir
+            "--min-uptime" ($min_uptime | into string)
+        ]
+        let child_args = (
+            $base_child
+            | append (if ($notify_thread | is-not-empty) { ["--notify-thread" $notify_thread] } else { [] })
+            | append (if $retry_failed { ["--retry-failed"] } else { [] })
+        )
+        let res = (do { with-env { OTA_LOCK_HELD: "1" } { ^flock -n $paths.run_lock ...$child_args } } | complete)
+        if $res.exit_code == 0 {
+            return
+        }
+        # flock exits 1 without running the command when already locked.
+        if (is-locked $paths.run_lock) {
+            print "ota-auto: another build worker is already running"
+            return
+        }
+        exit $res.exit_code
+    }
+
+    apply-env $repo_dir
+    let cfg = (load-config $repo_dir)
+    let settings = $cfg.settings
+    let effective_min_uptime = if $min_uptime >= 0 { $min_uptime } else { $settings.min_uptime_sec }
+
+    let run_id = $"run-(date now | date to-timezone UTC | format date '%Y%m%dT%H%M%SZ')-(random int 100000..999999)"
+    let log_path = ($paths.logs | path join $"($run_id).log")
+    $env.OTA_LOG_FILE = $log_path
+    let started_at = (utcnow)
+
+    update-state $repo_dir {
+        running: {
+            run_id: $run_id
+            pid: $nu.pid
+            started_at: $started_at
+            log: $log_path
+        }
+    } | ignore
+    log-info $"OTA auto-build ($run_id) started"
+
+    let run_outcome = (try {
+        wait-for-uptime $effective_min_uptime
+        clean-debris $repo_dir $settings.tmpfs_dir | ignore
+
+        let pairs = (discover-pairs $repo_dir)
+        if ($pairs | is-empty) {
+            error make { msg: $"No signing key pairs found under ($repo_dir | path join 'device')" }
+        }
+
+        let state = (read-state $repo_dir)
+        let failed_targets = if $retry_failed { {} } else { $state.failed_targets? | default {} }
+        let devices = ($pairs | get device | uniq | sort)
+
+        mut acc_results = []
+        for device in $devices {
+            let users = ($pairs | where device == $device | get user | sort)
+            let fetched = (try {
+                { ok: true, version: (fetch-latest-version $device), err: "" }
+            } catch {|err|
+                { ok: false, version: "", err: $"fetch latest stable release failed: ($err.msg)" }
+            })
+            if not $fetched.ok {
+                log-error $"($device): ($fetched.err)"
+                for u in $users {
+                    $acc_results = ($acc_results | append { user: $u, device: $device, ok: false, error: $fetched.err })
+                }
+                continue
+            }
+            let latest = $fetched.version
+
+            mut pending_list = []
+            for user in $users {
+                let current = (built-version $repo_dir $user $device)
+                if ($current != null) and (version-gte $current $latest) {
+                    log-info $"($user)/($device): up to date \(($current)\)"
+                    $acc_results = ($acc_results | append { user: $user, device: $device, ok: true, skipped: true, version: $current })
+                    continue
+                }
+                let key = $"($user)/($device)"
+                let failed = ($failed_targets | get -o $key | default null)
+                if ($failed != null) and (($failed.version? | default "") == $latest) {
+                    let msg = $"($latest) previously failed; waiting for agent intervention"
+                    log-warn $"($key): ($msg)"
+                    $acc_results = ($acc_results | append { user: $user, device: $device, ok: false, skipped: true, version: $latest, error: $msg })
+                    continue
+                }
+                $pending_list = ($pending_list | append $user)
+            }
+            let pending = $pending_list
+            if ($pending | is-empty) { continue }
+
+            let official_dir = ($repo_dir | path join "official" $device)
+            let avb_pkmd = ($official_dir | path join "avb_pkmd.bin")
+            let ota_cert = ($official_dir | path join "ota.crt")
+            if not ($avb_pkmd | path exists) or not ($ota_cert | path exists) {
+                let msg = $"missing pinned official keys under ($official_dir) \(need avb_pkmd.bin and ota.crt\)"
+                log-error $"($device): ($msg)"
+                for u in $pending {
+                    $acc_results = ($acc_results | append { user: $u, device: $device, ok: false, version: $latest, error: $msg })
+                }
+                continue
+            }
+
+            let stock_base = (pick-work-base $settings $repo_dir --stock)
+            let stock_ota = ($stock_base | path join $"stock-($device)-ota_update-($latest).zip")
+            log-info $"($device): latest stable ($latest); building for ($pending | str join ', ')"
+
+            let dev_res = (try {
+                if not ($stock_ota | path exists) {
+                    let url = $"https://releases.grapheneos.org/($device)-ota_update-($latest).zip"
+                    log-info $"Downloading ($url) -> ($stock_ota)"
+                    download-file $url $stock_ota --user-agent "my-avbroot-setup-ota-auto" --timeout 60
+                    let sz_gib = (((ls -D $stock_ota | first | get size | into int) / (1024 * 1024 * 1024)) | math round --precision 2)
+                    log-info $"Downloaded ($stock_ota | path basename) \(($sz_gib) GiB\)"
+                }
+
+                # Verify ONCE per device, shared across all users for this device.
+                verify-ota $stock_ota $avb_pkmd $ota_cert $settings
+
+                let dev_cfg = ($cfg.devices | get -o $device | default {})
+                let raw_mods = ($dev_cfg.modules? | default null)
+                let tce_path = ($env.TCE_MODULE? | default "")
+                let eff_modules = (resolve-modules $raw_mods $tce_path)
+
+                mut user_results = []
+                for user in $pending {
+                    let u_res = (try {
+                        let out_dir = ($repo_dir | path join "ota" $user $device)
+                        patch-single-ota {
+                            repo: $repo_dir
+                            settings: $settings
+                            input: $stock_ota
+                            output: ""
+                            output_dir: $out_dir
+                            device_dir: ($repo_dir | path join "device" $user $device)
+                            verify_dir: $official_dir
+                            modules: $eff_modules
+                            tce_module: $tce_path
+                            skip_verify: true
+                            skip_custota: false
+                            debug_shell: false
+                        } | ignore
+
+                        let current = (built-version $repo_dir $user $device)
+                        if $current != $latest {
+                            error make { msg: $"update info version '($current)' != expected '($latest)'" }
+                        }
+                        prune-outputs $out_dir $device $settings.keep_builds
+                        { user: $user, device: $device, ok: true, version: $latest }
+                    } catch {|err|
+                        log-error $"($user)/($device): build failed: ($err.msg)"
+                        { user: $user, device: $device, ok: false, version: $latest, error: $err.msg }
+                    })
+                    $user_results = ($user_results | append $u_res)
+                }
+                $user_results
+            } catch {|err|
+                log-error $"($device): stock OTA preparation failed: ($err.msg)"
+                $pending | each {|u|
+                    { user: $u, device: $device, ok: false, version: $latest, error: $"stock OTA preparation failed: ($err.msg)" }
+                }
+            })
+
+            $acc_results = ($acc_results | append $dev_res)
+            if ($stock_ota | path exists) {
+                log-info $"Removing temporary stock OTA: ($stock_ota)"
+                rm -f $stock_ota
+            }
+        }
+
+        let failed = (
+            $acc_results
+            | where {|r| (not ($r.ok? | default false)) and (not ($r.skipped? | default false)) }
+            | each {|r| $"($r.user)/($r.device): ($r.error? | default 'failed')" }
+        )
+        {
+            results: $acc_results
+            error: (if ($failed | is-not-empty) { $failed | str join "; " } else { null })
+        }
+    } catch {|err|
+        log-error $"OTA auto-build crashed: ($err.msg)"
+        {
+            results: [{ user: null, device: null, ok: false, error: $err.msg }]
+            error: $err.msg
+        }
+    })
+
+    let results = $run_outcome.results
+    let overall_error = $run_outcome.error
+
+    let status = if $overall_error == null { "success" } else { "failed" }
+    let finished_at = (utcnow)
+
+    let prev_state = (read-state $repo_dir)
+    mut failed_targets_next = ($prev_state.failed_targets? | default {})
+    for r in $results {
+        if ($r.user? == null) or ($r.device? == null) { continue }
+        let key = $"($r.user)/($r.device)"
+        if ($r.ok? | default false) {
+            if ($key in ($failed_targets_next | columns)) {
+                $failed_targets_next = ($failed_targets_next | reject $key)
+            }
+        } else if (not ($r.skipped? | default false)) and ($r.version? != null) {
+            $failed_targets_next = ($failed_targets_next | upsert $key {
+                version: $r.version
+                run_id: $run_id
+                failed_at: $finished_at
+                error: ($r.error? | default "failed")
+            })
+        }
+    }
+
+    let final_state = (update-state $repo_dir {
+        running: null
+        last: {
+            run_id: $run_id
+            status: $status
+            started_at: $started_at
+            finished_at: $finished_at
+            error: $overall_error
+            results: $results
+            log: $log_path
+        }
+        failed_targets: $failed_targets_next
+    })
+
+    log-info $"OTA auto-build ($run_id) finished: ($status)"
+    if $status == "failed" and ($notify_thread | is-not-empty) {
+        notify-t3 $repo_dir $final_state $notify_thread | ignore
+    }
+
+    if $status != "success" {
+        exit 1
+    }
+}
