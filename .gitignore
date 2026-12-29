@@ -13,6 +13,4 @@ device/*
 *.zip
 *.patched
 *.bin
-__pycache__/
-node_modules/
 state/

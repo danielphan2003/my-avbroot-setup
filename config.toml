@@ -1,0 +1,121 @@
+# Unified configuration for ota.nu.
+#
+# Users and devices for `ota.nu auto` / `check` / `tick` are discovered from:
+#   device/<user>/<device>/{avb.key,ota.key,ota.crt}
+# Pinned official GrapheneOS verification material lives in:
+#   official/<device>/{avb_pkmd.bin,ota.crt}
+#
+# Devices without a [devices.<name>] entry build all modules with `default = true`.
+
+[settings]
+keep_builds = 2
+min_uptime_sec = 300
+rayon_threads = 4
+nice = 19
+ionice_class = "idle"
+cpu_quota = "400%"
+tmpfs_dir = "/dev/shm"
+min_tmpfs_gib = 10
+min_stock_tmpfs_gib = 12
+
+# Declarative rootless module sources.
+# Supported source forms:
+#   { github = "owner/repo", prefix = "AssetPrefix" }        # optional: tag = "v1.2"
+#   { zip = "path/to/module.zip" }                           # optional: sig = "path.sig"
+#   { glob = "module/MyMod-*-release.zip" }                  # picks newest match
+#   { url = "https://example.com/mod.zip" }                  # optional: sig_url, sha256
+
+[modules.alterinstaller]
+default = true
+verify_ssh = true
+source = { github = "chenxiaolong/AlterInstaller", prefix = "AlterInstaller" }
+
+[modules.bcr]
+default = true
+verify_ssh = true
+source = { github = "chenxiaolong/BCR", prefix = "BCR" }
+
+[modules.custota]
+default = true
+verify_ssh = true
+selinux = true
+source = { github = "chenxiaolong/Custota", prefix = "Custota" }
+
+[modules.msd]
+default = true
+verify_ssh = true
+selinux = true
+source = { github = "chenxiaolong/MSD", prefix = "MSD" }
+
+[modules.oemunlockonboot]
+default = true
+verify_ssh = true
+source = { github = "chenxiaolong/OEMUnlockOnBoot", prefix = "OEMUnlockOnBoot" }
+
+[modules.tce]
+default = false
+selinux = true
+source = { glob = "module/TCE-*-release.zip" }
+
+[devices.caiman]
+modules = [
+  "custota",
+  "msd",
+  "bcr",
+  "oemunlockonboot",
+  "alterinstaller",
+  "tce",
+]
+
+# Named build profiles replacing legacy per-device wrapper scripts.
+# Run with: ./ota.nu build --profile <name> --input <ota.zip>
+
+[profiles.caiman_gos]
+user = "daniel"
+device = "caiman"
+modules = [
+  "custota",
+  "msd",
+  "bcr",
+  "oemunlockonboot",
+  "alterinstaller",
+  "tce",
+]
+
+[profiles.caiman_gos_magisk]
+user = "daniel"
+device = "caiman"
+modules = [
+  "custota",
+  "msd",
+  "bcr",
+  "oemunlockonboot",
+  "alterinstaller",
+  "tce",
+]
+magisk_preinit_device = "sda10"
+
+[profiles.panther_magisk]
+device = "panther"
+magisk_preinit_device = "metadata"
+
+[profiles.panther_ksu_gki]
+device = "panther"
+ksu_mode = "gki"
+
+[profiles.panther_ksu_lkm]
+device = "panther"
+ksu_mode = "lkm"
+ksu_block = "init_boot"
+
+[profiles.panther_sultan]
+device = "panther"
+kernel_boot = "~/src/github.com/kerneltoast/android_kernel_google_gs201/out/arch/arm64/boot/Image"
+kernel_dtbo = "~/src/github.com/kerneltoast/android_kernel_google_gs201/out/arch/arm64/boot/dts/google/dtbo.img"
+
+[profiles.panther_sultan_ksu_lkm]
+device = "panther"
+kernel_boot = "~/src/github.com/kerneltoast/android_kernel_google_gs201/out/arch/arm64/boot/Image"
+kernel_dtbo = "~/src/github.com/kerneltoast/android_kernel_google_gs201/out/arch/arm64/boot/dts/google/dtbo.img"
+ksu_mode = "lkm"
+ksu_block = "init_boot"
