@@ -20,11 +20,9 @@ use lib/fs.nu [
 ]
 use lib/kernel.nu [prepare-kernel-images]
 use lib/modules.nu [
-    ALL_MODULE_NAMES
-    OFFICIAL_MODULES
-    ensure-official-module
     inject-module
     module-needs-selinux
+    resolve-module-source
 ]
 use lib/sys.nu [
     apply-env
@@ -36,6 +34,7 @@ use lib/sys.nu [
     log-warn
     make-temp-dir
     notify-t3
+    or-default
     pick-work-base
     read-state
     run-cmd
@@ -46,8 +45,25 @@ use lib/sys.nu [
 ]
 
 # Unified GrapheneOS OTA builder and automation CLI.
+# Running with no subcommand in a terminal launches an interactive build prompt.
 def main [] {
-    print "Usage: ota.nu <build|auto|check|tick|status|clean|profiles> [options]"
+    if (is-terminal --stdin) {
+        let action = (
+            ["build (interactive)" "check" "status" "profiles" "modules" "clean"]
+            | input list $"(ansi cyan)What would you like to do?(ansi reset)"
+        )
+        if $action == null { return }
+        match $action {
+            "build (interactive)" => { main build }
+            "check" => { main check }
+            "status" => { main status }
+            "profiles" => { main profiles }
+            "modules" => { main modules }
+            "clean" => { main clean }
+        }
+        return
+    }
+    print "Usage: ota.nu <build|auto|check|tick|status|clean|profiles|modules> [options]"
     print "Run `ota.nu <subcommand> --help` for details."
 }
 
@@ -58,27 +74,78 @@ def output-filename [input_ota: string, output_dir: string, suffixes: list<strin
     $output_dir | path join $"($parts).zip"
 }
 
-def resolve-modules [raw_modules: any, tce_module: string]: nothing -> list<string> {
-    if $raw_modules == null {
-        let base = ($OFFICIAL_MODULES | columns | sort)
-        if ($tce_module | is-not-empty) {
-            return ($base | append "tce")
+def parse-module-overrides [raw: list<string>]: nothing -> record {
+    $raw | reduce --fold {} {|item, acc|
+        let idx = ($item | str index-of "=")
+        if $idx == -1 {
+            error make { msg: $"Invalid --module-zip '($item)' (expected name=path)" }
         }
-        return $base
+        let k = ($item | str substring ..<$idx | str trim | str lowercase)
+        let v = ($item | str substring ($idx + 1).. | str trim)
+        if ($k | is-empty) or ($v | is-empty) {
+            error make { msg: $"Invalid --module-zip '($item)' (expected name=path)" }
+        }
+        $acc | upsert $k $v
+    }
+}
+
+def default-module-names [module_defs: record]: nothing -> list<string> {
+    $module_defs
+    | transpose name def
+    | where {|r| $r.def.default? | default false }
+    | get name
+    | sort
+}
+
+def resolve-module-list [raw_modules: any, module_defs: record]: nothing -> list<string> {
+    if $raw_modules == null {
+        return (default-module-names $module_defs)
     }
     let list = if ($raw_modules | describe | str starts-with "list") {
         $raw_modules | each {|m| $m | str trim | str lowercase } | where {|m| $m | is-not-empty }
     } else {
         $raw_modules | into string | split row "," | each {|m| $m | str trim | str lowercase } | where {|m| $m | is-not-empty }
     }
-    let invalid = ($list | where {|m| $m not-in $ALL_MODULE_NAMES })
+    let known = ($module_defs | columns)
+    let invalid = ($list | where {|m| $m not-in $known })
     if ($invalid | is-not-empty) {
-        error make { msg: $"Invalid module\(s\): ($invalid | str join ', ') \(valid: ($ALL_MODULE_NAMES | str join ', ')\)" }
-    }
-    if ("tce" in $list) and ($tce_module | is-empty) {
-        error make { msg: "Module list includes 'tce', but TCE module path is missing (set --module-tce or TCE_MODULE)" }
+        error make { msg: $"Unknown module\(s\): ($invalid | str join ', ') \(configured in config.toml: ($known | sort | str join ', ')\)" }
     }
     $list
+}
+
+def find-local-otas [repo_dir: string]: nothing -> list<string> {
+    let roots = [
+        ($repo_dir | path join "original")
+        ("~" | path expand | path join "Downloads")
+    ] | where {|d| $d | path exists }
+
+    $roots
+    | each {|d|
+        try {
+            glob ($d | path join "*-ota_update-*.zip")
+        } catch {
+            []
+        }
+    }
+    | flatten
+    | uniq
+    | sort
+}
+
+def prompt-passphrase [env_name: string, label: string]: nothing -> string {
+    let existing = ($env | get -o $env_name | default "")
+    if ($existing | is-not-empty) {
+        return $existing
+    }
+    if not (is-terminal --stdin) {
+        error make { msg: $"Please set ($env_name)" }
+    }
+    let entered = (input --suppress-output $"(ansi yellow)($label) \(($env_name)\): (ansi reset)")
+    if ($entered | is-empty) {
+        error make { msg: $"($env_name) cannot be empty" }
+    }
+    $entered
 }
 
 def verify-ota [
@@ -133,7 +200,7 @@ def ensure-verification-material [
 }
 
 # Single-pass in-process OTA patching pipeline.
-# Deletes unpacked trees and raw images immediately after each partition packs
+# Deletes unpacked trees and raw images right after each partition repacks
 # so peak tmpfs/disk usage drops by ~2x during `avbroot ota patch` and `gen-csig`.
 def patch-single-ota [opts: record] {
     let settings = $opts.settings
@@ -166,30 +233,22 @@ def patch-single-ota [opts: record] {
         let prev_tmpdir = ($env.TMPDIR? | default "")
         $env.TMPDIR = $work_root
 
-        # Verify stock OTA only when the caller hasn't already verified it once.
         if not ($opts.skip_verify? | default false) {
             let vm = (ensure-verification-material $input_ota $work_root $opts.verify_dir $settings)
             verify-ota $input_ota $vm.avb_pkmd $vm.ota_cert $settings
         }
 
-        # Resolve module zips/sigs.
-        let token = ($env.GH_TOKEN? | default "")
         let module_dir = ($opts.repo | path join "module")
-        mut resolved_modules = []
-        for name in $opts.modules {
-            if $name == "tce" {
-                let tce = ($opts.tce_module | path expand)
-                if not ($tce | path exists) {
-                    error make { msg: $"TCE module not found: ($tce)" }
-                }
-                $resolved_modules = ($resolved_modules | append { name: "tce", zip: $tce, sig: "" })
-            } else {
-                let pair = (ensure-official-module $name $module_dir $token)
-                $resolved_modules = ($resolved_modules | append { name: $name, zip: $pair.zip, sig: $pair.sig })
+        let module_defs = $opts.module_defs
+        let overrides = ($opts.module_overrides? | default {})
+        let resolved_modules = (
+            $opts.modules | each {|name|
+                let def = ($module_defs | get $name)
+                let ovr = ($overrides | get -o $name | default "")
+                resolve-module-source $name $def $opts.repo $module_dir $ovr
             }
-        }
+        )
 
-        # Prepare optional kernel / KernelSU replacements.
         mut suffixes = []
         mut patch_extra = ($opts.patch_args? | default [])
         let magisk = ($opts.magisk? | default "")
@@ -225,7 +284,7 @@ def patch-single-ota [opts: record] {
         mut replacements = $kern.replacements
 
         if ($resolved_modules | is-not-empty) {
-            let need_selinux = (module-needs-selinux $opts.modules)
+            let need_selinux = (module-needs-selinux $opts.modules $module_defs)
             let ext_parts = if $need_selinux { ["system" "vendor"] } else { ["system"] }
             let boot_parts = if $need_selinux { ["vendor_boot"] } else { [] }
             let all_parts = ($ext_parts | append $boot_parts)
@@ -240,7 +299,6 @@ def patch-single-ota [opts: record] {
                 run-cmd $ex_argv --low-prio --nice $settings.nice --ionice-class $settings.ionice_class --rayon-threads $settings.rayon_threads
             }
 
-            # Unpack boot images (vendor_boot) for sepolicy patching.
             for p in $boot_parts {
                 let pdir = ($work_root | path join $p)
                 mkdir $pdir
@@ -249,7 +307,6 @@ def patch-single-ota [opts: record] {
                 run-cmd ["avbroot" "cpio" "unpack" "--quiet" "--input" ($pdir | path join "ramdisk.img.0")] --cwd $pdir
             }
 
-            # Unpack ext images (system, vendor).
             for p in $ext_parts {
                 let pdir = ($work_root | path join $p)
                 mkdir $pdir
@@ -273,13 +330,11 @@ def patch-single-ota [opts: record] {
             }
 
             for m in $resolved_modules {
-                $sys_fs = (inject-module $m.name $m.zip $m.sig $sys_fs $sepolicies $tools_tmp)
+                $sys_fs = (inject-module $m $sys_fs $sepolicies $tools_tmp)
             }
 
             ext-flush $sys_fs
 
-            # Repack each partition and immediately drop its unpacked tree + raw.img
-            # so peak footprint shrinks before `avbroot ota patch`.
             if "vendor" in $ext_parts {
                 let vdir = ($work_root | path join "vendor")
                 let vimg = ($images_dir | path join "vendor.img")
@@ -336,7 +391,6 @@ def patch-single-ota [opts: record] {
         }
         run-cmd $patch_argv --low-prio --nice $settings.nice --ionice-class $settings.ionice_class --rayon-threads $settings.rayon_threads
 
-        # Free all replacement images before `custota-tool gen-csig` reads the output zip.
         rm -rf $images_dir
 
         if not ($opts.skip_custota? | default false) {
@@ -407,17 +461,17 @@ def prune-outputs [out_dir: string, device: string, keep: int] {
     }
 }
 
-# Build a single OTA using a named profile from ota-build.toml or explicit flags.
+# Build a single OTA using a profile from config.toml, explicit flags, or interactive prompts.
 def "main build" [
     --repo: string = ""            # Repository root (defaults to script directory)
-    --profile: string = ""         # Named profile from ota-build.toml
+    --profile: string = ""         # Named profile from config.toml
     --device: string = ""          # Device codename (overrides profile)
     --user: string = ""            # User profile under device/<user>/<device>
     --input: string = ""           # Input stock OTA zip
     --output: string = ""          # Output patched OTA zip
     --verify-dir: string = ""      # Pinned official verification dir (avb_pkmd.bin, ota.crt)
-    --modules: string = ""         # Comma-separated module list
-    --module-tce: string = ""      # TCE module zip path
+    --modules: string = ""         # Comma-separated module list from config.toml
+    --module-zip: list<string> = [] # Override a module zip (repeatable: name=path)
     --magisk: string = ""          # Magisk APK path
     --magisk-preinit-device: string = "" # Magisk preinit block device
     --kernel-zip: string = ""      # AnyKernel3 zip path
@@ -435,43 +489,91 @@ def "main build" [
     let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
     apply-env $repo_dir
     let cfg = (load-config $repo_dir)
+    let interactive = (is-terminal --stdin)
 
-    let prof = if ($profile | is-not-empty) {
-        if not ($profile in ($cfg.profiles | columns)) {
-            error make { msg: $"Unknown profile '($profile)'. Available: ($cfg.profiles | columns | sort | str join ', ')" }
+    # Pick a profile interactively if neither --profile nor --device was supplied in a TTY.
+    let chosen_profile = if ($profile | is-not-empty) {
+        $profile
+    } else if ($device | is-empty) and $interactive {
+        let names = ($cfg.profiles | columns | sort)
+        if ($names | is-not-empty) {
+            let pick = ($names | append "[custom]" | input list $"(ansi cyan)Select build profile:(ansi reset)")
+            if $pick == null { return }
+            if $pick == "[custom]" { "" } else { $pick }
+        } else {
+            ""
         }
-        $cfg.profiles | get $profile
+    } else {
+        ""
+    }
+
+    let prof = if ($chosen_profile | is-not-empty) {
+        if not ($chosen_profile in ($cfg.profiles | columns)) {
+            error make { msg: $"Unknown profile '($chosen_profile)'. Available: ($cfg.profiles | columns | sort | str join ', ')" }
+        }
+        $cfg.profiles | get $chosen_profile
     } else {
         {}
     }
 
-    let eff_device = if ($device | is-not-empty) { $device } else { $prof.device? | default "" }
-    if ($eff_device | is-empty) {
-        error make { msg: "Specify --device or --profile" }
-    }
-    let eff_user = if ($user | is-not-empty) { $user } else { $prof.user? | default "" }
-    if ($input | is-empty) {
-        error make { msg: "Specify --input <stock-ota.zip>" }
+    let eff_device = (
+        (if ($device | is-not-empty) { $device } else { $prof.device? | default null })
+        | or-default {
+            if not $interactive { error make { msg: "Specify --device or --profile" } }
+            input $"(ansi green)Device codename \(e.g. caiman\): (ansi reset)"
+        }
+    )
+    let eff_user = if ($user | is-not-empty) {
+        $user
+    } else if ($prof.user? | is-not-empty) {
+        $prof.user
+    } else if ($chosen_profile | is-empty) and $interactive {
+        let known_users = (discover-pairs $repo_dir | where device == $eff_device | get user | uniq | sort)
+        if ($known_users | is-not-empty) {
+            let pick = ($known_users | append "[none]" | input list $"(ansi green)User profile for ($eff_device):(ansi reset)")
+            if $pick == null or $pick == "[none]" { "" } else { $pick }
+        } else {
+            ""
+        }
+    } else {
+        ""
     }
 
-    let eff_tce = if ($module_tce | is-not-empty) {
-        $module_tce
-    } else if ($prof.tce_module_env? | is-not-empty) and (($env | get -o $prof.tce_module_env | default "") | is-not-empty) {
-        $env | get $prof.tce_module_env
-    } else if ($prof.tce_module? | is-not-empty) {
-        $prof.tce_module
-    } else {
-        $env.TCE_MODULE? | default ""
-    }
+    let eff_input = (
+        (if ($input | is-not-empty) { $input } else { null })
+        | or-default {
+            if not $interactive { error make { msg: "Specify --input <stock-ota.zip>" } }
+            let local = (find-local-otas $repo_dir)
+            if ($local | is-not-empty) {
+                let pick = ($local | append "[enter path]" | input list $"(ansi cyan)Select stock OTA zip:(ansi reset)")
+                if $pick == null { error make { msg: "Aborted" } }
+                if $pick == "[enter path]" {
+                    input $"(ansi cyan)Path to stock OTA zip: (ansi reset)"
+                } else {
+                    $pick
+                }
+            } else {
+                input $"(ansi cyan)Path to stock OTA zip: (ansi reset)"
+            }
+        }
+    )
 
     let raw_mods = if ($modules | is-not-empty) {
         $modules
     } else if ($prof.modules? != null) {
         $prof.modules
+    } else if ($chosen_profile | is-empty) and $interactive {
+        let all_names = ($cfg.modules | columns | sort)
+        let picks = ($all_names | input list --multi $"(ansi cyan)Select modules \(Space to toggle, Enter to confirm\):(ansi reset)")
+        $picks | default []
     } else {
         null
     }
-    let eff_modules = (resolve-modules $raw_mods $eff_tce)
+    let eff_modules = (resolve-module-list $raw_mods $cfg.modules)
+    let overrides = (parse-module-overrides $module_zip)
+
+    let pass_avb = (prompt-passphrase "PASS_AVB_ENV_VAR" "AVB key passphrase")
+    let pass_ota = (prompt-passphrase "PASS_OTA_ENV_VAR" "OTA key passphrase")
 
     let device_dir = if ($eff_user | is-not-empty) {
         $repo_dir | path join "device" $eff_user $eff_device
@@ -494,33 +596,36 @@ def "main build" [
         }
     }
 
-    patch-single-ota {
-        repo: $repo_dir
-        settings: $cfg.settings
-        input: $input
-        output: $output
-        output_dir: $output_dir
-        device_dir: $device_dir
-        verify_dir: $eff_verify
-        modules: $eff_modules
-        tce_module: $eff_tce
-        magisk: $magisk
-        magisk_preinit_device: (if ($magisk_preinit_device | is-not-empty) { $magisk_preinit_device } else { $prof.magisk_preinit_device? | default "" })
-        kernel_zip: $kernel_zip
-        kernel_boot: (if ($kernel_boot | is-not-empty) { $kernel_boot } else { $prof.kernel_boot? | default "" })
-        kernel_dtbo: (if ($kernel_dtbo | is-not-empty) { $kernel_dtbo } else { $prof.kernel_dtbo? | default "" })
-        ksu_block: (if ($ksu_block | is-not-empty) { $ksu_block } else { $prof.ksu_block? | default "" })
-        ksu_mode: (if ($ksu_mode | is-not-empty) { $ksu_mode } else { $prof.ksu_mode? | default "" })
-        ksu_module: (if ($ksu_module | is-not-empty) { $ksu_module } else { "~/Downloads/android14-6.1_kernelsu.ko" | path expand })
-        ksu_kmi: $ksu_kmi
-        patch_args: $patch_arg
-        skip_verify: $skip_verify
-        skip_custota: $skip_custota
-        debug_shell: $debug_shell
-    } | ignore
+    with-env { PASS_AVB_ENV_VAR: $pass_avb, PASS_OTA_ENV_VAR: $pass_ota } {
+        patch-single-ota {
+            repo: $repo_dir
+            settings: $cfg.settings
+            module_defs: $cfg.modules
+            module_overrides: $overrides
+            input: $eff_input
+            output: $output
+            output_dir: $output_dir
+            device_dir: $device_dir
+            verify_dir: $eff_verify
+            modules: $eff_modules
+            magisk: $magisk
+            magisk_preinit_device: (if ($magisk_preinit_device | is-not-empty) { $magisk_preinit_device } else { $prof.magisk_preinit_device? | default "" })
+            kernel_zip: $kernel_zip
+            kernel_boot: (if ($kernel_boot | is-not-empty) { $kernel_boot } else { $prof.kernel_boot? | default "" })
+            kernel_dtbo: (if ($kernel_dtbo | is-not-empty) { $kernel_dtbo } else { $prof.kernel_dtbo? | default "" })
+            ksu_block: (if ($ksu_block | is-not-empty) { $ksu_block } else { $prof.ksu_block? | default "" })
+            ksu_mode: (if ($ksu_mode | is-not-empty) { $ksu_mode } else { $prof.ksu_mode? | default "" })
+            ksu_module: (if ($ksu_module | is-not-empty) { $ksu_module } else { "~/Downloads/android14-6.1_kernelsu.ko" | path expand })
+            ksu_kmi: $ksu_kmi
+            patch_args: $patch_arg
+            skip_verify: $skip_verify
+            skip_custota: $skip_custota
+            debug_shell: $debug_shell
+        } | ignore
+    }
 }
 
-# List named build profiles configured in ota-build.toml.
+# List named build profiles configured in config.toml.
 def "main profiles" [--repo: string = ""] {
     let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
     let cfg = (load-config $repo_dir)
@@ -531,9 +636,38 @@ def "main profiles" [--repo: string = ""] {
             name: $r.name
             user: ($r.spec.user? | default "-")
             device: ($r.spec.device? | default "-")
-            modules: (($r.spec.modules? | default ["(official)"]) | str join ",")
+            modules: (($r.spec.modules? | default ["(default)"]) | str join ",")
             ksu: ($r.spec.ksu_mode? | default "-")
             magisk_preinit: ($r.spec.magisk_preinit_device? | default "-")
+        }
+    }
+}
+
+# List declarative rootless module sources configured in config.toml.
+def "main modules" [--repo: string = ""] {
+    let repo_dir = if ($repo | is-not-empty) { $repo | path expand } else { $REPO_DEFAULT }
+    let cfg = (load-config $repo_dir)
+    $cfg.modules
+    | transpose name spec
+    | each {|r|
+        let src = ($r.spec.source? | default {})
+        let desc = if ("github" in ($src | columns)) {
+            $"github:($src.github)"
+        } else if ("zip" in ($src | columns)) {
+            $"zip:($src.zip)"
+        } else if ("glob" in ($src | columns)) {
+            $"glob:($src.glob)"
+        } else if ("url" in ($src | columns)) {
+            $"url:($src.url)"
+        } else {
+            "(none)"
+        }
+        {
+            name: $r.name
+            default: ($r.spec.default? | default false)
+            verify_ssh: ($r.spec.verify_ssh? | default false)
+            selinux: ($r.spec.selinux? | default false)
+            source: $desc
         }
     }
 }
@@ -620,7 +754,13 @@ def "main check" [
     if $json {
         print ($res | to json --raw)
     } else {
-        print $"status: ($res.status)"
+        let color = match $res.status {
+            "up_to_date" => (ansi green)
+            "needs_build" => (ansi yellow)
+            "running" => (ansi blue)
+            _ => (ansi red)
+        }
+        print $"status: ($color)($res.status)(ansi reset)"
         for t in $res.targets {
             print $"  ($t.user)/($t.device): ($t.current) -> ($t.latest)"
         }
@@ -675,7 +815,7 @@ def start-worker [repo_dir: string, cfg: record, notify_thread: string] {
     }
 
     let settings = $cfg.settings
-    mut args = [
+    let args = [
         "--user"
         "--collect"
         "--quiet"
@@ -772,7 +912,6 @@ def "main auto" [
         if $res.exit_code == 0 {
             return
         }
-        # flock exits 1 without running the command when already locked.
         if (is-locked $paths.run_lock) {
             print "ota-auto: another build worker is already running"
             return
@@ -880,9 +1019,7 @@ def "main auto" [
                 verify-ota $stock_ota $avb_pkmd $ota_cert $settings
 
                 let dev_cfg = ($cfg.devices | get -o $device | default {})
-                let raw_mods = ($dev_cfg.modules? | default null)
-                let tce_path = ($env.TCE_MODULE? | default "")
-                let eff_modules = (resolve-modules $raw_mods $tce_path)
+                let eff_modules = (resolve-module-list ($dev_cfg.modules? | default null) $cfg.modules)
 
                 mut user_results = []
                 for user in $pending {
@@ -891,13 +1028,14 @@ def "main auto" [
                         patch-single-ota {
                             repo: $repo_dir
                             settings: $settings
+                            module_defs: $cfg.modules
+                            module_overrides: {}
                             input: $stock_ota
                             output: ""
                             output_dir: $out_dir
                             device_dir: ($repo_dir | path join "device" $user $device)
                             verify_dir: $official_dir
                             modules: $eff_modules
-                            tce_module: $tce_path
                             skip_verify: true
                             skip_custota: false
                             debug_shell: false
@@ -949,7 +1087,6 @@ def "main auto" [
 
     let results = $run_outcome.results
     let overall_error = $run_outcome.error
-
     let status = if $overall_error == null { "success" } else { "failed" }
     let finished_at = (utcnow)
 

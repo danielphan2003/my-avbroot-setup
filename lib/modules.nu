@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Daniel Phan
 # SPDX-License-Identifier: GPL-3.0-only
 
-use config.nu [version-tuple zip-list]
+use config.nu [zip-list]
 use fs.nu [add-init-rc ext-append-member ext-extract-member]
-use sys.nu [download-file fetch-text log-info log-warn run-cmd]
+use sys.nu [download-file fetch-github-latest-tag log-info log-warn run-cmd]
 
 # https://codeberg.org/chenxiaolong/chenxiaolong
 # https://gitlab.com/chenxiaolong/chenxiaolong
@@ -14,32 +14,10 @@ export const SSH_PUBLIC_KEYS_CHENXIAOLONG = [
     "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBABt85I9r6oUSJuVzyr0QUPbPSz7L2jgZ7EGst/vdFBrGEfA8cUjuExL+UTV9JWtlM0RqRCqCVaExRa9t86OaBLyeAElO3RWOEGU7sxF3K9Is7e/sMdKcoBjrvfHJO8oqXPneowTMDScMREecrd/q1tnq6TLPlhOhrhs5D1PHa84pNsi/Q=="
 ]
 
-export const OFFICIAL_MODULES = {
-    alterinstaller: { repo: "AlterInstaller", prefix: "AlterInstaller", selinux: false }
-    bcr: { repo: "BCR", prefix: "BCR", selinux: false }
-    custota: { repo: "Custota", prefix: "Custota", selinux: true }
-    msd: { repo: "MSD", prefix: "MSD", selinux: true }
-    oemunlockonboot: { repo: "OEMUnlockOnBoot", prefix: "OEMUnlockOnBoot", selinux: false }
-}
-
-export const ALL_MODULE_NAMES = [
-    "alterinstaller"
-    "bcr"
-    "custota"
-    "msd"
-    "oemunlockonboot"
-    "tce"
-]
-
-export def module-needs-selinux [names: list<string>]: nothing -> bool {
+export def module-needs-selinux [names: list<string>, module_defs: record]: nothing -> bool {
     $names | any {|n|
-        if $n == "tce" {
-            true
-        } else if ($n in ($OFFICIAL_MODULES | columns)) {
-            $OFFICIAL_MODULES | get $n | get selinux
-        } else {
-            false
-        }
+        let def = ($module_defs | get -o $n | default {})
+        $def.selinux? | default false
     }
 }
 
@@ -70,8 +48,16 @@ export def verify-ssh-sig [zip_path: string, sig_path: string, tmp_dir: string] 
     }
 }
 
+def verify-sha256 [file_path: string, expected: string] {
+    let norm = ($expected | str trim | str lowercase)
+    if ($norm | is-empty) { return }
+    let actual = (open --raw $file_path | hash sha256 | str lowercase)
+    if $actual != $norm {
+        error make { msg: $"SHA256 mismatch for ($file_path): expected ($norm), got ($actual)" }
+    }
+}
+
 def version-cmp-key [ver: string]: nothing -> string {
-    # Pad numeric chunks for lexicographic ordering matching natural version sort.
     $ver
     | split row -r '([0-9]+)'
     | enumerate
@@ -85,72 +71,162 @@ def version-cmp-key [ver: string]: nothing -> string {
     | str join ""
 }
 
-def cached-official-module [name: string, module_dir: string] {
-    let info = ($OFFICIAL_MODULES | get $name)
-    if not ($module_dir | path exists) {
-        return null
+def resolve-path [repo: string, raw: string]: nothing -> string {
+    if ($raw | str starts-with "~") {
+        $raw | path expand
+    } else if ($raw | str starts-with "/") {
+        $raw
+    } else {
+        $repo | path join $raw
     }
-    let pattern = $"($info.prefix)-*-release.zip"
+}
+
+def cached-github-module [prefix: string, module_dir: string, verify_ssh: bool] {
+    if not ($module_dir | path exists) { return null }
     let matches = (
         try {
-            glob ($module_dir | path join $pattern)
-            | where {|z| ($"($z).sig" | path exists) }
+            glob ($module_dir | path join $"($prefix)-*-release.zip")
+            | where {|z| (not $verify_ssh) or ($"($z).sig" | path exists) }
             | each {|z|
                 let base = ($z | path basename)
-                let ver = ($base | str replace $"($info.prefix)-" "" | str replace "-release.zip" "")
-                { key: (version-cmp-key $ver), zip: $z, sig: $"($z).sig" }
+                let ver = ($base | str replace $"($prefix)-" "" | str replace "-release.zip" "")
+                {
+                    key: (version-cmp-key $ver)
+                    zip: $z
+                    sig: (if ($"($z).sig" | path exists) { $"($z).sig" } else { "" })
+                }
             }
             | sort-by key --reverse
         } catch {
             []
         }
     )
-    if ($matches | is-empty) {
-        return null
-    }
+    if ($matches | is-empty) { return null }
     let best = ($matches | first)
     { zip: $best.zip, sig: $best.sig }
 }
 
-export def ensure-official-module [
+# Resolve a module declared under [modules.<name>] in config.toml.
+# Supports source forms: { github, prefix, [tag] }, { zip, [sig] }, { glob }, { url, [sig_url], [sha256] }.
+export def resolve-module-source [
     name: string
+    def: record
+    repo: string
     module_dir: string
-    token: string = ""
+    override_zip: string = ""
 ]: nothing -> record {
-    let info = ($OFFICIAL_MODULES | get $name)
-    let api_url = $"https://api.github.com/repos/chenxiaolong/($info.repo)/tags"
+    let verify_ssh = ($def.verify_ssh? | default false)
+    let src = ($def.source? | default {})
+
+    if ($override_zip | is-not-empty) {
+        let z = (resolve-path $repo $override_zip)
+        if not ($z | path exists) {
+            error make { msg: $"Override zip not found for module '($name)': ($z)" }
+        }
+        let s = if ($"($z).sig" | path exists) { $"($z).sig" } else { "" }
+        if $verify_ssh and ($s | is-empty) {
+            error make { msg: $"Missing SSH signature ($z).sig for module '($name)'" }
+        }
+        return { name: $name, zip: $z, sig: $s, verify_ssh: $verify_ssh }
+    }
+
     mkdir $module_dir
 
-    try {
-        log-info $"Fetching latest release tag: ($info.repo)"
-        let tags = (fetch-text $api_url --token $token --accept "application/vnd.github+json" --timeout 30 | from json)
-        if ($tags | is-empty) {
-            error make { msg: $"No tags found for chenxiaolong/($info.repo)" }
+    if ("github" in ($src | columns)) {
+        let gh_repo = $src.github
+        let prefix = ($src.prefix? | default ($gh_repo | split row "/" | last))
+        let pinned_tag = ($src.tag? | default "")
+        try {
+            let tag = if ($pinned_tag | is-not-empty) {
+                $pinned_tag
+            } else {
+                log-info $"Checking latest release for ($gh_repo)"
+                fetch-github-latest-tag $gh_repo
+            }
+            let ver = ($tag | str replace -r '^v' '')
+            let filename = ($src.asset? | default $"($prefix)-($ver)-release.zip")
+            let zip_path = ($module_dir | path join $filename)
+            let sig_path = $"($zip_path).sig"
+            let base_url = $"https://github.com/($gh_repo)/releases/download/($tag)/($filename)"
+
+            log-info $"Resolved ($name) -> ($gh_repo) ($tag)"
+            if not ($zip_path | path exists) {
+                log-info $"Downloading ($filename)"
+                download-file $base_url $zip_path --accept "application/octet-stream"
+            }
+            if $verify_ssh and not ($sig_path | path exists) {
+                log-info $"Downloading ($filename).sig"
+                download-file $"($base_url).sig" $sig_path --accept "application/octet-stream"
+            }
+            verify-sha256 $zip_path ($src.sha256? | default "")
+            { name: $name, zip: $zip_path, sig: (if $verify_ssh { $sig_path } else { "" }), verify_ssh: $verify_ssh }
+        } catch {|err|
+            let cached = (cached-github-module $prefix $module_dir $verify_ssh)
+            if $cached == null {
+                error make { msg: $"Failed to fetch ($gh_repo) for module '($name)' and no cached copy found: ($err.msg)" }
+            }
+            log-warn $"Failed to fetch ($gh_repo); using cached ($cached.zip | path basename)"
+            { name: $name, zip: $cached.zip, sig: $cached.sig, verify_ssh: $verify_ssh }
         }
-        let tag = ($tags | first | get name)
-        let ver = ($tag | str replace -r '^v' '')
-        let filename = $"($info.prefix)-($ver)-release.zip"
+    } else if ("zip" in ($src | columns)) {
+        let z = (resolve-path $repo $src.zip)
+        if not ($z | path exists) {
+            error make { msg: $"Module '($name)' zip not found: ($z)" }
+        }
+        let s = if ($src.sig? | is-not-empty) {
+            resolve-path $repo $src.sig
+        } else if ($"($z).sig" | path exists) {
+            $"($z).sig"
+        } else {
+            ""
+        }
+        if $verify_ssh and (not ($s | is-not-empty) or not ($s | path exists)) {
+            error make { msg: $"Missing SSH signature for module '($name)': ($s)" }
+        }
+        verify-sha256 $z ($src.sha256? | default "")
+        { name: $name, zip: $z, sig: $s, verify_ssh: $verify_ssh }
+    } else if ("glob" in ($src | columns)) {
+        let pattern = (resolve-path $repo $src.glob)
+        let matches = (
+            try {
+                glob $pattern
+                | where {|p| ($p | path type) == "file" }
+                | each {|p| { path: $p, modified: (ls -D $p | first | get modified) } }
+                | sort-by modified --reverse
+            } catch {
+                []
+            }
+        )
+        if ($matches | is-empty) {
+            error make { msg: $"No module zip matched glob for '($name)': ($pattern)" }
+        }
+        let z = ($matches | first | get path)
+        let s = if ($"($z).sig" | path exists) { $"($z).sig" } else { "" }
+        if $verify_ssh and ($s | is-empty) {
+            error make { msg: $"Missing SSH signature ($z).sig for module '($name)'" }
+        }
+        log-info $"Resolved ($name) -> ($z | path basename)"
+        { name: $name, zip: $z, sig: $s, verify_ssh: $verify_ssh }
+    } else if ("url" in ($src | columns)) {
+        let url = $src.url
+        let filename = ($src.filename? | default ($url | split row "?" | first | path basename))
         let zip_path = ($module_dir | path join $filename)
         let sig_path = $"($zip_path).sig"
-        let base_url = $"https://github.com/chenxiaolong/($info.repo)/releases/download/($tag)/($filename)"
-
-        log-info $"Latest release for ($info.repo) is ($tag)"
         if not ($zip_path | path exists) {
-            log-info $"Downloading ($filename)"
-            download-file $base_url $zip_path --token $token --accept "application/octet-stream"
+            log-info $"Downloading ($url)"
+            download-file $url $zip_path
         }
-        if not ($sig_path | path exists) {
-            log-info $"Downloading ($filename).sig"
-            download-file $"($base_url).sig" $sig_path --token $token --accept "application/octet-stream"
+        let sig_url = ($src.sig_url? | default "")
+        if $verify_ssh and not ($sig_path | path exists) {
+            if ($sig_url | is-empty) {
+                error make { msg: $"Module '($name)' sets verify_ssh=true but has no sig_url" }
+            }
+            download-file $sig_url $sig_path
         }
-        { zip: $zip_path, sig: $sig_path }
-    } catch {|err|
-        let cached = (cached-official-module $name $module_dir)
-        if $cached == null {
-            error make { msg: $"Failed to fetch ($info.repo) and no cached copy found: ($err.msg)" }
-        }
-        log-warn $"Failed to fetch latest ($info.repo) release; using cached ($cached.zip | path basename)"
-        $cached
+        verify-sha256 $zip_path ($src.sha256? | default "")
+        { name: $name, zip: $zip_path, sig: (if $verify_ssh { $sig_path } else { "" }), verify_ssh: $verify_ssh }
+    } else {
+        error make { msg: $"Module '($name)' has no valid source in config.toml \(use github, zip, glob, or url\)" }
     }
 }
 
@@ -179,14 +255,15 @@ def patch-sepolicies [
 }
 
 export def inject-module [
-    name: string
-    zip_path: string
-    sig_path: string
+    mod: record
     sys_fs: record
     sepolicies: list<string>
     tmp_dir: string
 ]: nothing -> record {
-    if ($name in ($OFFICIAL_MODULES | columns)) {
+    let name = $mod.name
+    let zip_path = $mod.zip
+    let sig_path = ($mod.sig? | default "")
+    if ($mod.verify_ssh? | default false) {
         verify-ssh-sig $zip_path $sig_path $tmp_dir
     }
 
@@ -329,7 +406,16 @@ export def inject-module [
             })
         }
         _ => {
-            error make { msg: $"Unknown module: ($name)" }
+            # Generic rootless module injection for custom config.toml [modules.<name>] entries.
+            log-info $"Injecting custom module ($name): ($zip_path)"
+            for e in $entries {
+                if ($e | str ends-with ".apk") or ($e | str ends-with ".xml") {
+                    $fs = (ext-extract-member $fs $zip_path $e)
+                }
+            }
+            if "plat_seapp_contexts" in $entries {
+                $fs = (ext-append-member $fs $zip_path "plat_seapp_contexts" "system/etc/selinux/plat_seapp_contexts")
+            }
         }
     }
 

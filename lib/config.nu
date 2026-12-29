@@ -18,7 +18,7 @@ export const DEFAULT_SETTINGS = {
 }
 
 export def load-config [repo: string]: nothing -> record {
-    let path = ($repo | path join "ota-build.toml")
+    let path = ($repo | path join "config.toml")
     let raw = if ($path | path exists) {
         open --raw $path | from toml
     } else {
@@ -27,6 +27,7 @@ export def load-config [repo: string]: nothing -> record {
     let settings = ($DEFAULT_SETTINGS | merge ($raw.settings? | default {}))
     {
         settings: $settings
+        modules: ($raw.modules? | default {})
         devices: ($raw.devices? | default {})
         profiles: ($raw.profiles? | default {})
     }

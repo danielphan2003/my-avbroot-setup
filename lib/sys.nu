@@ -1,6 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Daniel Phan
 # SPDX-License-Identifier: GPL-3.0-only
 
+export def or-default [default: closure] {
+    if ($in == null) or (($in | describe) == "string" and ($in | is-empty)) {
+        do $default
+    } else {
+        $in
+    }
+}
+
 export def utcnow []: nothing -> string {
     date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ"
 }
@@ -331,7 +339,6 @@ export def clean-debris [repo: string, tmpfs_dir: string]: nothing -> record {
 export def download-file [
     url: string
     dest: string
-    --token: string = ""
     --user-agent: string = "my-avbroot-setup"
     --accept: string = ""
     --timeout: int = 30
@@ -340,20 +347,18 @@ export def download-file [
     let tmp = $"($dest).part"
     rm -f $tmp
 
-    mut cfg_lines = [
-        $"url = \"($url)\""
-        $"user-agent = \"($user_agent)\""
+    mut args = [
+        "-fSL" "--retry" "3" "--retry-delay" "5"
+        "--connect-timeout" ($timeout | into string)
+        "-A" $user_agent
     ]
     if ($accept | is-not-empty) {
-        $cfg_lines = ($cfg_lines | append $"header = \"Accept: ($accept)\"")
+        $args = ($args | append ["-H" $"Accept: ($accept)"])
     }
-    if ($token | is-not-empty) {
-        $cfg_lines = ($cfg_lines | append $"header = \"Authorization: Bearer ($token)\"")
-    }
-    let cfg = ($cfg_lines | str join "\n") + "\n"
+    $args = ($args | append ["-o" $tmp $url])
 
     try {
-        $cfg | ^curl -fSL --retry 3 --retry-delay 5 --connect-timeout $timeout -K - -o $tmp
+        ^curl ...$args
         mv --force $tmp $dest
     } catch {|err|
         rm -f $tmp
@@ -363,24 +368,41 @@ export def download-file [
 
 export def fetch-text [
     url: string
-    --token: string = ""
     --user-agent: string = "my-avbroot-setup"
     --accept: string = ""
     --timeout: int = 30
 ]: nothing -> string {
-    mut cfg_lines = [
-        $"url = \"($url)\""
-        $"user-agent = \"($user_agent)\""
+    mut args = [
+        "-fsSL"
+        "--connect-timeout" ($timeout | into string)
+        "--max-time" ($timeout | into string)
+        "-A" $user_agent
     ]
     if ($accept | is-not-empty) {
-        $cfg_lines = ($cfg_lines | append $"header = \"Accept: ($accept)\"")
+        $args = ($args | append ["-H" $"Accept: ($accept)"])
     }
-    if ($token | is-not-empty) {
-        $cfg_lines = ($cfg_lines | append $"header = \"Authorization: Bearer ($token)\"")
-    }
-    let cfg = ($cfg_lines | str join "\n") + "\n"
+    $args = ($args | append $url)
+    ^curl ...$args
+}
 
-    $cfg | ^curl -fsSL --connect-timeout $timeout --max-time $timeout -K -
+# Resolve the latest release tag via GitHub's web redirect without API tokens or rate limits.
+export def fetch-github-latest-tag [repo: string, --timeout: int = 30]: nothing -> string {
+    let url = $"https://github.com/($repo)/releases/latest"
+    let eff = (
+        ^curl -fsSL
+            --connect-timeout ($timeout | into string)
+            --max-time ($timeout | into string)
+            -A "my-avbroot-setup"
+            -o /dev/null
+            -w "%{url_effective}"
+            $url
+        | str trim
+    )
+    let tag = ($eff | str trim --right --char "/" | path basename)
+    if ($tag | is-empty) or $tag == "latest" {
+        error make { msg: $"Could not resolve latest release tag for ($repo) from ($eff)" }
+    }
+    $tag
 }
 
 export def notify-t3 [repo: string, state: record, thread_id: string]: nothing -> bool {

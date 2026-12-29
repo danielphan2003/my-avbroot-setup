@@ -5,7 +5,7 @@
 # Pinned official GrapheneOS verification material lives in:
 #   official/<device>/{avb_pkmd.bin,ota.crt}
 #
-# Devices without a [devices.<name>] entry build all official modules.
+# Devices without a [devices.<name>] entry build all modules with `default = true`.
 
 [settings]
 keep_builds = 2
@@ -17,6 +17,45 @@ cpu_quota = "400%"
 tmpfs_dir = "/dev/shm"
 min_tmpfs_gib = 10
 min_stock_tmpfs_gib = 12
+
+# Declarative rootless module sources.
+# Supported source forms:
+#   { github = "owner/repo", prefix = "AssetPrefix" }        # optional: tag = "v1.2"
+#   { zip = "path/to/module.zip" }                           # optional: sig = "path.sig"
+#   { glob = "module/MyMod-*-release.zip" }                  # picks newest match
+#   { url = "https://example.com/mod.zip" }                  # optional: sig_url, sha256
+
+[modules.alterinstaller]
+default = true
+verify_ssh = true
+source = { github = "chenxiaolong/AlterInstaller", prefix = "AlterInstaller" }
+
+[modules.bcr]
+default = true
+verify_ssh = true
+source = { github = "chenxiaolong/BCR", prefix = "BCR" }
+
+[modules.custota]
+default = true
+verify_ssh = true
+selinux = true
+source = { github = "chenxiaolong/Custota", prefix = "Custota" }
+
+[modules.msd]
+default = true
+verify_ssh = true
+selinux = true
+source = { github = "chenxiaolong/MSD", prefix = "MSD" }
+
+[modules.oemunlockonboot]
+default = true
+verify_ssh = true
+source = { github = "chenxiaolong/OEMUnlockOnBoot", prefix = "OEMUnlockOnBoot" }
+
+[modules.tce]
+default = false
+selinux = true
+source = { glob = "module/TCE-*-release.zip" }
 
 [devices.caiman]
 modules = [
@@ -42,8 +81,6 @@ modules = [
   "alterinstaller",
   "tce",
 ]
-tce_module_env = "TCE_MODULE"
-tce_module = "~/src/github.com/eXtreames/TensorCardEmulator/app/build/distributions/release/TCE-NONE.r3.gd40eb9c-release.zip"
 
 [profiles.caiman_gos_magisk]
 user = "daniel"
@@ -57,8 +94,6 @@ modules = [
   "tce",
 ]
 magisk_preinit_device = "sda10"
-tce_module_env = "TCE_MODULE"
-tce_module = "~/src/github.com/eXtreames/TensorCardEmulator/app/build/distributions/debug/TCE-NONE.r3.gd40eb9c-debug.zip"
 
 [profiles.panther_magisk]
 device = "panther"
